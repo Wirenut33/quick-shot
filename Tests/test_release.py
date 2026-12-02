@@ -19,7 +19,7 @@ appstore = load("verify_appstore")
 
 class ReleaseTests(unittest.TestCase):
     def test_versions_increase_and_reruns_are_stable(self):
-        self.assertEqual(metadata.versions(10), ("1.5.10", "1010"))
+        self.assertEqual(metadata.versions(10), ("2.0.10", "1010"))
         self.assertEqual(metadata.versions(10), metadata.versions(10))
         self.assertGreater(int(metadata.versions(11)[1]), int(metadata.versions(10)[1]))
         with self.assertRaises(ValueError):

@@ -6,7 +6,7 @@ QuickShot 1.4 embeds Sparkle 2.9.6. Every installed 1.4+ copy checks the public 
 
 ## What merging a PR does
 
-The `QuickShot` GitHub Actions workflow validates pull requests and pushes to `main`. A successful main build creates a universal arm64/x86_64 app and publishes a GitHub Release with the archive and signed `appcast.xml`. No manual version bump or tag is required. The Git ancestry count gives each main commit a deterministic increasing version (currently `1.5.<count>`, build `1000 + count`), including merges and squash merges. Published reruns are skipped; superseded main commits cannot replace the current feed. A failed build/sign/upload leaves the last working release intact. Assets are uploaded to a draft before it becomes the latest public release.
+The `QuickShot` GitHub Actions workflow validates pull requests and pushes to `main`. A successful main build creates a universal arm64/x86_64 app and publishes a GitHub Release with the archive and signed `appcast.xml`. No manual version bump or tag is required. The Git ancestry count gives each main commit a deterministic increasing version (currently `2.0.<count>`, build `1000 + count`), including merges and squash merges. Published reruns are skipped; superseded main commits cannot replace the current feed. A failed build/sign/upload leaves the last working release intact. Assets are uploaded to a draft before it becomes the latest public release.
 
 Feed: https://github.com/Wirenut33/quick-shot/releases/latest/download/appcast.xml
 
