@@ -19,7 +19,7 @@ appstore = load("verify_appstore")
 
 class ReleaseTests(unittest.TestCase):
     def test_versions_increase_and_reruns_are_stable(self):
-        self.assertEqual(metadata.versions(10), ("1.5.10", "1010"))
+        self.assertEqual(metadata.versions(10), ("2.0.10", "1010"))
         self.assertEqual(metadata.versions(10), metadata.versions(10))
         self.assertGreater(int(metadata.versions(11)[1]), int(metadata.versions(10)[1]))
         with self.assertRaises(ValueError):
@@ -64,14 +64,16 @@ class ReleaseTests(unittest.TestCase):
         info = {"CFBundleIdentifier": "com.michaelmorale.QuickShot", "ITSAppUsesNonExemptEncryption": False,
                 "LSApplicationCategoryType": "public.app-category.utilities",
                 "NSHumanReadableCopyright": "Copyright", "LSMinimumSystemVersion": "15.0",
-                "NSCameraUsageDescription": "Camera bubble", "NSMicrophoneUsageDescription": "Voice-over"}
+                "NSCameraUsageDescription": "Camera bubble", "NSMicrophoneUsageDescription": "Voice-over",
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["quickshot"]}]}
         appstore.validate_info(info)
         for bad in [{**info, "SUFeedURL": "https://example.com/appcast.xml"},
                     {**info, "CFBundleIdentifier": "com.quickshot.QuickShot"},
                     {**info, "NSHumanReadableCopyright": ""},
                     {**info, "NSMicrophoneUsageDescription": ""},
                     {key: value for key, value in info.items() if key != "NSCameraUsageDescription"},
-                    {key: value for key, value in info.items() if key != "ITSAppUsesNonExemptEncryption"}]:
+                    {key: value for key, value in info.items() if key != "ITSAppUsesNonExemptEncryption"},
+                    {key: value for key, value in info.items() if key != "CFBundleURLTypes"}]:
             with self.assertRaises(ValueError):
                 appstore.validate_info(bad)
         appstore.validate_icon(Path(__file__).parents[1] / "QuickShot/Assets.xcassets/AppIcon.appiconset")

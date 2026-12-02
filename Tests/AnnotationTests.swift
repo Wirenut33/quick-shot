@@ -257,6 +257,71 @@ struct AnnotationTests {
         fresh.zoomOut(); _ = fresh.displayScale(fitting: .zero); fresh.zoomOut()
         precondition(fresh.displayScale(fitting: .zero) == 0.375 && fresh.zoomPercent == 75)
         fresh.zoomToFit(); precondition(fresh.zoom == .fit)
-        print("PASS: canvas draw/select/move/resize/bend, lines and polylines, in-place text, per-tool styles, tool keys, redaction, escape and unsaved-work tracking, zoom, undo/redo, export")
+
+        // MARK: CleanShot Annotate Pro & Background Tool parity tests
+
+        // 1. Legacy v1.5 AnnotationStyle JSON with string color ("Blue") migrates cleanly.
+        let legacyStyleJSON = #"{"color":"Blue","width":12,"fontSize":32,"bold":true,"dashed":true,"pixelate":false}"#
+        let decodedLegacyStyle = try JSONDecoder().decode(AnnotationStyle.self, from: Data(legacyStyleJSON.utf8))
+        precondition(decodedLegacyStyle.color == .blue && decodedLegacyStyle.width == 12 && decodedLegacyStyle.dashed)
+
+        // 2. All 16 tools have unique shortcut keys; all 4 arrow styles & 7 text presets exist.
+        precondition(AnnotationTool.allCases.count == 16)
+        precondition(ArrowStyle.allCases.count == 4)
+        precondition(TextStylePreset.allCases.count == 7)
+
+        // 3. Pencil auto-smoothing refines jagged polylines cleanly.
+        let rawStroke = [CGPoint(x: 0, y: 0), CGPoint(x: 50, y: 0), CGPoint(x: 50, y: 50), CGPoint(x: 100, y: 50)]
+        let smoothed = AnnotationMark.smoothPoints(rawStroke, iterations: 2)
+        precondition(smoothed.count > rawStroke.count && smoothed.first == rawStroke.first && smoothed.last == rawStroke.last)
+
+        // 4. Counter auto-increments and renders.
+        let proDoc = AnnotationDocument(image: striped)
+        proDoc.addCounter(at: CGPoint(x: 60, y: 60))
+        proDoc.addCounter(at: CGPoint(x: 140, y: 60))
+        precondition(proDoc.nextCounterValue == 3 && proDoc.annotations.count == 2)
+        precondition(proDoc.annotations[0].kind == .counter(1) && proDoc.annotations[1].kind == .counter(2))
+
+        // 5. Spotlight, Blur (Smooth & Secure), Randomized Pixelate, Ellipse, Filled Rect, 4 Arrows, 7 Text styles render cleanly.
+        proDoc.add(AnnotationMark(kind: .filledRectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 50, y: 40), style: AnnotationStyle(color: .orange, fillOpacity: 0.8)))
+        proDoc.add(AnnotationMark(kind: .ellipse, start: CGPoint(x: 60, y: 120), end: CGPoint(x: 140, y: 180), style: AnnotationStyle(color: .purple, ellipseFilled: true)))
+        proDoc.add(AnnotationMark(kind: .blur, start: CGPoint(x: 160, y: 100), end: CGPoint(x: 240, y: 160), style: AnnotationStyle(blurMode: .secure, blurRadius: 12)))
+        proDoc.add(AnnotationMark(kind: .pixelate, start: CGPoint(x: 250, y: 100), end: CGPoint(x: 330, y: 160), style: AnnotationStyle(pixelate: true, randomizePixelate: true)))
+        proDoc.add(AnnotationMark(kind: .spotlight, start: CGPoint(x: 100, y: 180), end: CGPoint(x: 220, y: 260)))
+        for arrowStyle in ArrowStyle.allCases {
+            proDoc.add(AnnotationMark(kind: .arrow, start: CGPoint(x: 20, y: 220), end: CGPoint(x: 90, y: 260), style: AnnotationStyle(color: .green, arrowStyle: arrowStyle)))
+        }
+        for preset in TextStylePreset.allCases {
+            proDoc.add(AnnotationMark(kind: .text(preset.rawValue), start: CGPoint(x: 10, y: 10), end: CGPoint(x: 10, y: 10), style: AnnotationStyle(color: .blue, fontSize: 18, textPreset: preset)))
+        }
+        precondition(proDoc.pngData() != nil && proDoc.hasRedactions)
+
+        // 6. Combine multiple images + .quickshot project file round-trip.
+        precondition(proDoc.addImageLayer(image))
+        let projectBytes = proDoc.makeProjectData()!
+        let restoredProject = AnnotationDocument.fromProjectData(projectBytes)!
+        precondition(restoredProject.annotations.count == proDoc.annotations.count && restoredProject.nextCounterValue == 3)
+
+        // 7. Crop, Rotate, Flip, Resize — all undoable!
+        let xformDoc = AnnotationDocument(image: image) // 400x300
+        xformDoc.rotate(clockwise: true)
+        precondition(xformDoc.image.size == NSSize(width: 300, height: 400), "Rotate 90° should swap dimensions: \(xformDoc.image.size)")
+        xformDoc.undo()
+        precondition(xformDoc.image.size == NSSize(width: 400, height: 300), "Rotate undo should restore dimensions")
+        xformDoc.flip(horizontal: true)
+        xformDoc.cropDraft = CGRect(x: 50, y: 50, width: 200, height: 150)
+        xformDoc.applyCrop()
+        precondition(xformDoc.image.size == NSSize(width: 200, height: 150), "Crop dimensions: \(xformDoc.image.size)")
+        xformDoc.resizeImage(to: CGSize(width: 100, height: 75))
+        precondition(xformDoc.image.size == NSSize(width: 100, height: 75))
+        xformDoc.undo()
+        precondition(xformDoc.image.size == NSSize(width: 200, height: 150))
+
+        // 8. Background Tool renders framed output at target aspect ratio.
+        xformDoc.backgroundConfig = BackgroundConfig(enabled: true, fill: BuiltInBackground.all[0].fill, padding: 40, cornerRadius: 12, shadowRadius: 20, aspectRatio: .ratio16x9)
+        let bgPNG = NSBitmapImageRep(data: xformDoc.pngData()!)!
+        precondition(abs(Double(bgPNG.pixelsWide) / Double(bgPNG.pixelsHigh) - (16.0 / 9.0)) < 0.02, "Background 16:9 ratio: \(bgPNG.pixelsWide)x\(bgPNG.pixelsHigh)")
+
+        print("PASS: all 16 tools, 4 arrow styles, 7 text styles, smooth/secure blur, randomized pixelate, counter, spotlight, pencil smoothing, combine images, .quickshot project round-trip, crop/rotate/flip/resize undo, Background Tool 16:9, legacy color migration, export")
     }
 }

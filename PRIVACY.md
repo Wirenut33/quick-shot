@@ -1,33 +1,36 @@
 # QuickShot Privacy Policy
 
-Effective 11 November 2026
+Effective 2 December 2026
 
 QuickShot does not collect, store or share any personal data.
 
 ## What stays on your Mac
 
-- **Screenshots.** QuickShot captures the screen only when you start a capture. Images go to the clipboard, the editor, your Snapshot Collection, or a folder you choose. They are never uploaded.
-- **Screen recordings.** QuickShot records the screen only while a recording is running. The microphone, system audio and camera are used only when you turn them on. Recordings stay in a temporary folder on your Mac until you copy or save them; one you discard is deleted. They are never uploaded.
-- **Recognised text.** Capture Text and Copy Text use Apple's on-device Vision framework. The image and the text never leave your Mac.
-- **Settings.** Your shortcuts, save folder and tool styles are stored in the app's preferences on your Mac.
+- **Screenshots.** QuickShot captures the screen only when you start a capture. Images go to the Quick Access Overlay, the Annotate editor, your Snapshot Collection, Capture History (if enabled), the clipboard, or a folder you choose. They are never uploaded by QuickShot.
+- **Capture History.** When enabled (default: 7 days, configurable from Off to 30 days in Settings › History), recent captures are stored locally inside QuickShot's Application Support folder on your Mac and pruned automatically. If you redact a screenshot in Annotate and copy or save it, QuickShot replaces the stored history copy with the flattened redacted version. You can turn History off or clear it at any time.
+- **Editable project files (`.quickshot`).** Standard Copy, Save (PNG/JPEG/TIFF), Share, and Drag Me always export flattened images. Saving an editable `.quickshot` project file intentionally keeps original unflattened image data so marks can be revised later; QuickShot warns you if redactions are present.
+- **Screen recordings & cursor telemetry.** QuickShot records the screen only while a recording is running. The microphone, system audio, camera and keystroke HUD are used only when you turn them on. Cursor position and click timestamps for Studio Mode Smart Zooms are stored strictly locally in a sidecar file alongside the recording and deleted with it. Recordings are never uploaded.
+- **Recognised text (OCR).** Capture Text, Copy Text and Smart Highlighter use Apple's on-device Vision framework. Images and text never leave your Mac.
+- **Settings & presets.** Your shortcuts, save folder, custom color palette, background presets and tool styles are stored in local app preferences on your Mac.
 
 ## What QuickShot does not do
 
-- No account or sign-in.
+- No account, sign-in, or proprietary cloud hosting.
 - No analytics, telemetry, advertising or tracking.
 - No third-party SDKs that collect data.
 
 ## Network use
 
 - **App Store version:** QuickShot makes no network connections.
-- **Direct download version:** QuickShot checks GitHub for signed app updates. That request is an ordinary download of an update file; like any web request it reveals your IP address to GitHub, and it carries no information about you or your screenshots. You can turn automatic updates off in Settings.
+- **Direct download version:** QuickShot checks GitHub for signed app updates via Sparkle. That request reveals your IP address to GitHub like any web request and carries no information about you or your captures. You can turn automatic updates off in Settings.
 
 ## Permissions
 
-- **Screen & System Audio Recording** is required by macOS for any app that captures the screen. System audio is recorded only during a screen recording with System Audio turned on.
-- **Microphone** is asked for only when you start a recording with Microphone turned on, and is used only while recording.
-- **Camera** is asked for only when you start a recording with Camera turned on. The camera turns on when you start a recording, so you can place its bubble during the countdown, and turns off when the recording ends or is cancelled. Its picture is shown on your screen in a bubble, which the screen recording includes.
-- **Files and folders.** QuickShot can write only to the folder you choose and to files you name in a save dialog.
+- **Screen & System Audio Recording** is required by macOS for any app that captures the screen or system audio.
+- **Microphone** is requested only when you start a recording with Microphone turned on.
+- **Camera** is requested only when you start a recording with Camera turned on.
+- **Input Monitoring** (optional) is requested only when you turn on the Keystrokes HUD during recording so QuickShot can display pressed shortcuts on screen. Keystrokes are never logged or stored.
+- **Files and folders.** QuickShot writes only to folders you choose, files you name in a save dialog, or its own local Application Support / temporary directories.
 - **Login item.** QuickShot opens at login only if you turn that on.
 
 ## Changes

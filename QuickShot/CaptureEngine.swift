@@ -36,14 +36,18 @@ enum CaptureEngine {
         return content.displays.first { $0.frame.contains(pointer) } ?? content.displays.first
     }
 
-    static func capture(_ display: SCDisplay) async throws -> DisplayCapture {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    static func capture(
+        _ display: SCDisplay,
+        excludingWindows: [SCWindow] = [],
+        showsCursor: Bool = false
+    ) async throws -> DisplayCapture {
+        let filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
         let configuration = SCStreamConfiguration()
         // The defaults add the pointer and pick a size unrelated to the display.
         let size = pixelSize(of: display, filter: filter)
         configuration.width = Int(size.width)
         configuration.height = Int(size.height)
-        configuration.showsCursor = false
+        configuration.showsCursor = showsCursor
         configuration.captureResolution = .best
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
@@ -53,16 +57,47 @@ enum CaptureEngine {
         }
     }
 
-    static func captureAll(_ displays: [SCDisplay]) async throws -> [DisplayCapture] {
+    static func captureAll(
+        _ displays: [SCDisplay],
+        excludingWindows: [SCWindow] = [],
+        showsCursor: Bool = false
+    ) async throws -> [DisplayCapture] {
         var captures: [DisplayCapture] = []
         for display in displays {
-            captures.append(try await capture(display))
+            captures.append(try await capture(display, excludingWindows: excludingWindows, showsCursor: showsCursor))
         }
         return captures
     }
 
+    /// Captures a specific top-left display rectangle fresh (used by Live non-frozen selection,
+    /// Capture Previous Area, and Scrolling Capture).
+    static func capture(
+        _ display: SCDisplay,
+        rect: CGRect,
+        excludingWindows: [SCWindow] = [],
+        showsCursor: Bool = false
+    ) async throws -> CGImage {
+        let filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
+        let configuration = SCStreamConfiguration()
+        let scale = max(1, CGFloat(filter.pointPixelScale))
+        let clipped = rect.intersection(CGRect(origin: .zero, size: display.frame.size))
+        guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else {
+            throw ScreenshotError.invalidImage
+        }
+        configuration.sourceRect = clipped
+        configuration.width = max(1, Int((clipped.width * scale).rounded()))
+        configuration.height = max(1, Int((clipped.height * scale).rounded()))
+        configuration.showsCursor = showsCursor
+        configuration.captureResolution = .best
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        } catch {
+            throw classify(error)
+        }
+    }
+
     /// Captures one window on its own, including any part hidden behind other windows.
-    static func capture(_ window: SCWindow) async throws -> CGImage {
+    static func capture(_ window: SCWindow, includeShadow: Bool = false) async throws -> CGImage {
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let configuration = SCStreamConfiguration()
         let scale = max(1, CGFloat(filter.pointPixelScale))
@@ -71,7 +106,7 @@ enum CaptureEngine {
         configuration.height = max(1, Int((rect.height * scale).rounded()))
         configuration.showsCursor = false
         configuration.captureResolution = .best
-        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreShadowsSingleWindow = !includeShadow
         configuration.shouldBeOpaque = false
         do {
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)

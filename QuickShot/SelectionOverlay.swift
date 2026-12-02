@@ -5,8 +5,9 @@
 
 import AppKit
 
-/// Shows each display's frozen frame and lets the user drag an area or click a window.
-/// Because the frame is frozen, open menus and hover states stay capturable.
+/// Shows each display's frozen (or live transparent) overlay and lets the user drag an area
+/// or click a window, with optional crosshair, 8× pixel magnifier loupe, hex color copy,
+/// edge snapping, and aspect-ratio lock (Shift).
 @MainActor
 final class SelectionOverlayController {
     enum Mode { case area, window }
@@ -16,8 +17,8 @@ final class SelectionOverlayController {
         /// The picked window, plus the same region cut from the frozen frame in case a
         /// live capture of the window fails.
         case window(WindowCandidate, fallback: CGImage?)
-        /// For recording: the chosen area in display points from the display's top-left
-        /// corner. A picked window gives its visible frame on that display.
+        /// Returns the chosen area in display points from the display's top-left corner
+        /// (used for recording, scrolling capture, and Live non-frozen captures).
         case region(CGRect, displayID: CGDirectDisplayID)
         case cancelled
     }
@@ -28,19 +29,39 @@ final class SelectionOverlayController {
     let areaHint: String
     /// Return the selected rectangle instead of cutting it from the frozen frame.
     let returnsRegion: Bool
+    /// When false, renders a live transparent overlay and returns `.region` so the caller
+    /// captures a fresh frame after dismissing the overlay.
+    let freezeScreen: Bool
+    let showCrosshair: Bool
+    let showMagnifier: Bool
     private var panels: [OverlayPanel] = []
     private var continuation: CheckedContinuation<Outcome, Never>?
+
+    /// Remembered display + rect from the most recent area selection for "Capture Previous Area".
+    private(set) var selectedRegion: LastCaptureRegion?
 
     var allowsWindowMode: Bool { !windows.isEmpty }
     /// One per display while the overlay is up.
     var overlayViews: [OverlayView] { panels.map(\.overlayView) }
 
-    init(displays: [DisplayCapture], windows: [WindowCandidate], mode: Mode, areaHint: String, returnsRegion: Bool = false) {
+    init(
+        displays: [DisplayCapture],
+        windows: [WindowCandidate],
+        mode: Mode,
+        areaHint: String,
+        returnsRegion: Bool = false,
+        freezeScreen: Bool = true,
+        showCrosshair: Bool = true,
+        showMagnifier: Bool = true
+    ) {
         self.displays = displays
         self.windows = windows
         self.mode = windows.isEmpty ? .area : mode
         self.areaHint = areaHint
         self.returnsRegion = returnsRegion
+        self.freezeScreen = freezeScreen
+        self.showCrosshair = showCrosshair
+        self.showMagnifier = showMagnifier
     }
 
     func run() async -> Outcome {
@@ -56,7 +77,13 @@ final class SelectionOverlayController {
         for capture in displays {
             guard let screen = NSScreen.screens.first(where: { $0.displayID == capture.displayID }) else { continue }
             let frames = windows.map { CaptureGeometry.overlayRect(for: $0.frame, displayFrame: capture.frame) }
-            let panel = OverlayPanel(screen: screen, capture: capture, windowFrames: frames, controller: self)
+            let panel = OverlayPanel(
+                screen: screen,
+                capture: capture,
+                windowFrames: frames,
+                freezeScreen: freezeScreen,
+                controller: self
+            )
             panels.append(panel)
             if screen.frame.contains(pointer) { keyPanel = panel }
         }
@@ -81,7 +108,8 @@ final class SelectionOverlayController {
     }
 
     func finishArea(_ rect: CGRect, in view: OverlayView) {
-        if returnsRegion {
+        selectedRegion = LastCaptureRegion(displayID: view.capture.displayID, rect: rect)
+        if returnsRegion || !freezeScreen {
             finish(.region(rect, displayID: view.capture.displayID))
             return
         }
@@ -129,28 +157,36 @@ final class SelectionOverlayController {
 final class OverlayPanel: NSPanel {
     let overlayView: OverlayView
 
-    init(screen: NSScreen, capture: DisplayCapture, windowFrames: [CGRect], controller: SelectionOverlayController) {
+    init(
+        screen: NSScreen,
+        capture: DisplayCapture,
+        windowFrames: [CGRect],
+        freezeScreen: Bool = true,
+        controller: SelectionOverlayController
+    ) {
         overlayView = OverlayView(capture: capture, windowFrames: windowFrames, controller: controller)
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        isOpaque = true
+        isOpaque = freezeScreen
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
         acceptsMouseMovedEvents = true
-        backgroundColor = .black
+        backgroundColor = freezeScreen ? .black : .clear
 
         let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        let frozen = NSView(frame: container.bounds)
-        frozen.autoresizingMask = [.width, .height]
-        frozen.wantsLayer = true
-        frozen.layer?.contents = capture.image
-        frozen.layer?.contentsGravity = .resize
+        if freezeScreen {
+            let frozen = NSView(frame: container.bounds)
+            frozen.autoresizingMask = [.width, .height]
+            frozen.wantsLayer = true
+            frozen.layer?.contents = capture.image
+            frozen.layer?.contentsGravity = .resize
+            container.addSubview(frozen)
+        }
         overlayView.frame = container.bounds
         overlayView.autoresizingMask = [.width, .height]
-        container.addSubview(frozen)
         container.addSubview(overlayView)
         contentView = container
         setFrame(screen.frame, display: true)
@@ -161,7 +197,7 @@ final class OverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Draws the dimming, the selection and the hints above the frozen frame.
+/// Draws the dimming, the selection, optional crosshair, pixel magnifier loupe, and hints.
 final class OverlayView: NSView {
     let capture: DisplayCapture
     /// Candidate window frames in this overlay's space, front to back.
@@ -169,8 +205,10 @@ final class OverlayView: NSView {
     private weak var controller: SelectionOverlayController?
     private var dragStart: CGPoint?
     private var dragCurrent: CGPoint?
+    private var lockSquare = false
     private var pointer: CGPoint?
     private var hoveredWindow: Int?
+    private var copiedHexFlash: String?
 
     init(capture: DisplayCapture, windowFrames: [CGRect], controller: SelectionOverlayController) {
         self.capture = capture
@@ -210,6 +248,9 @@ final class OverlayView: NSView {
 
     private var selection: CGRect? {
         guard let dragStart, let dragCurrent else { return nil }
+        if lockSquare {
+            return CaptureGeometry.aspectLockedSelection(from: dragStart, to: dragCurrent, aspectRatio: 1, in: bounds)
+        }
         return CaptureGeometry.selection(from: dragStart, to: dragCurrent, in: bounds)
     }
 
@@ -248,22 +289,37 @@ final class OverlayView: NSView {
             if let hoveredWindow { controller.finishWindow(at: hoveredWindow, in: self) }
             return
         }
-        dragStart = pointer
-        dragCurrent = pointer
+        let snapped = event.modifierFlags.contains(.option)
+            ? pointer
+            : CaptureGeometry.snapPoint(pointer, toFrames: windowFrames, bounds: bounds, threshold: 5)
+        dragStart = snapped
+        dragCurrent = snapped
+        lockSquare = event.modifierFlags.contains(.shift)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        pointer = convert(event.locationInWindow, from: nil)
-        if dragStart != nil { dragCurrent = pointer }
+        let raw = convert(event.locationInWindow, from: nil)
+        pointer = raw
+        lockSquare = event.modifierFlags.contains(.shift)
+        if dragStart != nil {
+            dragCurrent = event.modifierFlags.contains(.option)
+                ? raw
+                : CaptureGeometry.snapPoint(raw, toFrames: windowFrames, bounds: bounds, threshold: 5)
+        }
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
         guard controller?.mode == .area, dragStart != nil else { return }
-        dragCurrent = convert(event.locationInWindow, from: nil)
+        let raw = convert(event.locationInWindow, from: nil)
+        dragCurrent = event.modifierFlags.contains(.option)
+            ? raw
+            : CaptureGeometry.snapPoint(raw, toFrames: windowFrames, bounds: bounds, threshold: 5)
+        lockSquare = event.modifierFlags.contains(.shift)
         let rect = selection ?? .zero
         dragStart = nil
         dragCurrent = nil
+        lockSquare = false
         // A click without a drag is not a selection; stay open.
         if rect.width >= 4, rect.height >= 4 {
             controller?.finishArea(rect, in: self)
@@ -280,7 +336,15 @@ final class OverlayView: NSView {
         switch event.keyCode {
         case 53: controller?.cancel()
         case 49: controller?.toggleMode()
-        default: break
+        default:
+            if event.charactersIgnoringModifiers?.lowercased() == "c",
+               let pointer,
+               let sample = CaptureGeometry.sampleHexColor(at: pointer, overlaySize: bounds.size, image: capture.image) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(sample.hex, forType: .string)
+                copiedHexFlash = "Copied \(sample.hex)"
+                needsDisplay = true
+            }
         }
     }
 
@@ -316,15 +380,23 @@ final class OverlayView: NSView {
             border.stroke()
             drawSizeLabel(for: highlighted)
         } else if controller.mode == .area, let pointer {
-            drawCrosshair(at: pointer)
+            if controller.showCrosshair { drawCrosshair(at: pointer) }
+        }
+
+        if controller.mode == .area, controller.showMagnifier, let pointer {
+            drawMagnifier(at: pointer)
         }
 
         if pointer != nil || dragStart != nil {
-            drawHint(controller.mode == .window
-                     ? "Click a window   ·   Space: select an area   ·   Esc: cancel"
-                     : controller.allowsWindowMode
-                        ? "\(controller.areaHint)   ·   Space: pick a window   ·   Esc: cancel"
-                        : "\(controller.areaHint)   ·   Esc: cancel")
+            if let flash = copiedHexFlash {
+                drawHint("\(flash)   ·   Drag to select an area   ·   Esc: cancel")
+            } else {
+                drawHint(controller.mode == .window
+                         ? "Click a window   ·   Space: select an area   ·   Esc: cancel"
+                         : controller.allowsWindowMode
+                            ? "\(controller.areaHint)   ·   Space: window   ·   Shift: 1:1   ·   C: copy color   ·   Esc: cancel"
+                            : "\(controller.areaHint)   ·   Esc: cancel")
+            }
         }
     }
 
@@ -337,6 +409,71 @@ final class OverlayView: NSView {
         lines.lineWidth = 1
         NSColor.white.withAlphaComponent(0.55).setStroke()
         lines.stroke()
+    }
+
+    /// 8× circular pixel loupe showing the exact pixels around the pointer plus coordinates and HEX color.
+    private func drawMagnifier(at point: CGPoint) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, bounds.width > 0, bounds.height > 0 else { return }
+        let diameter: CGFloat = 116
+        let offset: CGFloat = 24
+        var originX = point.x + offset
+        var originY = point.y + offset
+        if originX + diameter + 8 > bounds.maxX { originX = point.x - offset - diameter }
+        if originY + diameter + 34 > bounds.maxY { originY = point.y - offset - diameter - 26 }
+        let loupeRect = CGRect(x: originX, y: originY, width: diameter, height: diameter)
+
+        let scaleX = CGFloat(capture.image.width) / bounds.width
+        let scaleY = CGFloat(capture.image.height) / bounds.height
+        let sampleSpan = 15 // 15×15 image pixels magnified ~7.7×
+        let cx = Int((point.x * scaleX).rounded(.down))
+        let cy = Int((point.y * scaleY).rounded(.down))
+        let crop = CGRect(
+            x: max(0, min(capture.image.width - sampleSpan, cx - sampleSpan / 2)),
+            y: max(0, min(capture.image.height - sampleSpan, cy - sampleSpan / 2)),
+            width: min(sampleSpan, capture.image.width),
+            height: min(sampleSpan, capture.image.height)
+        )
+        guard let patch = capture.image.cropping(to: crop) else { return }
+
+        ctx.saveGState()
+        let clipPath = CGPath(ellipseIn: loupeRect, transform: nil)
+        ctx.addPath(clipPath)
+        ctx.clip()
+        ctx.interpolationQuality = .none
+        // OverlayView is flipped, so flip vertically when drawing the CGImage patch right-side up.
+        ctx.translateBy(x: loupeRect.minX, y: loupeRect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(patch, in: CGRect(origin: .zero, size: loupeRect.size))
+        ctx.restoreGState()
+
+        // Pixel reticle in center.
+        let cell = diameter / CGFloat(sampleSpan)
+        let centerPixel = CGRect(x: loupeRect.midX - cell / 2, y: loupeRect.midY - cell / 2, width: cell, height: cell)
+        NSColor.white.setStroke()
+        let reticle = NSBezierPath(rect: centerPixel)
+        reticle.lineWidth = 1.5
+        reticle.stroke()
+
+        // Outer ring.
+        let ring = NSBezierPath(ovalIn: loupeRect)
+        NSColor.black.withAlphaComponent(0.6).setStroke()
+        ring.lineWidth = 3
+        ring.stroke()
+        NSColor.white.setStroke()
+        ring.lineWidth = 1.5
+        ring.stroke()
+
+        // Info pill below loupe: HEX + coordinates.
+        let hex = CaptureGeometry.sampleHexColor(at: point, overlaySize: bounds.size, image: capture.image)?.hex ?? ""
+        let label = "\(hex)  \(Int(point.x)),\(Int(point.y))" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = label.size(withAttributes: attrs)
+        let pillW = max(diameter, textSize.width + 14)
+        let pillRect = CGRect(x: loupeRect.midX - pillW / 2, y: loupeRect.maxY + 4, width: pillW, height: textSize.height + 6)
+        drawPill(label, attributes: attrs, in: pillRect, textSize: textSize)
     }
 
     private func drawSizeLabel(for rect: CGRect) {

@@ -60,6 +60,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            statusBarController?.handleIncomingURL(url)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         statusBarController?.shouldTerminate() ?? .terminateNow
     }

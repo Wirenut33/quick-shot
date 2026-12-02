@@ -172,7 +172,124 @@ struct RecordingTests {
         let shortDelay = ((shortFrame?[kCGImagePropertyGIFDictionary] as? [CFString: Any])?[kCGImagePropertyGIFUnclampedDelayTime] as? Double) ?? 0
         precondition(CGImageSourceGetCount(shortSource) == 1 && abs(shortDelay - 0.05) < 0.001, "Short GIF lasts \(shortDelay)s")
 
-        print("PASS: recording geometry and timecodes, trimmed MOV with mixed audio, muted MOV, empty range refused, deduplicated looping GIF, still stretches keep their picture")
+        // MARK: CleanShot Studio Mode, Pause/Resume Concatenation, MP4, Smart Zooms & Smooth Cursor
+
+        // 1. Pause/Resume segment concatenation with static-frame segment + 2 audio tracks.
+        let seg1 = folder.appendingPathComponent("seg1.mov")
+        let seg2 = folder.appendingPathComponent("seg2.mov")
+        try await SyntheticRecording.write(to: seg1, seconds: 1, frameRate: 10, audioTracks: 2, videoFrames: 5)
+        try await SyntheticRecording.write(to: seg2, seconds: 1, frameRate: 10, audioTracks: 2)
+        let joined = folder.appendingPathComponent("joined.mov")
+        try await VideoExporter.concatenateSegments([seg1, seg2], to: joined)
+        let joinedAsset = AVURLAsset(url: joined)
+        let joinedDuration = try await joinedAsset.load(.duration).seconds
+        let joinedAudioCount = try await joinedAsset.loadTracks(withMediaType: .audio).count
+        precondition(abs(joinedDuration - 2.0) < 0.2 && joinedAudioCount == 1, "Pause/Resume concat: \(joinedDuration)s, audio tracks=\(joinedAudioCount)")
+
+        // 2. Direct MP4 H.264 export.
+        let mp4Out = folder.appendingPathComponent("clip.mp4")
+        try await VideoExporter.exportMovie(from: source, edit: VideoEdit(start: 0, end: 1.5, includesAudio: true), to: mp4Out, fileType: .mp4)
+        let mp4Duration = try await AVURLAsset(url: mp4Out).load(.duration).seconds
+        precondition(abs(mp4Duration - 1.5) < 0.15, "MP4 export duration: \(mp4Duration)s")
+
+        // 3. Cursor telemetry sidecar + CursorSmoother jitter reduction.
+        var noisySamples: [CursorSample] = []
+        for i in 0..<60 {
+            let t = Double(i) / 30.0
+            let jitter: CGFloat = (i % 2 == 0) ? 0.04 : -0.04
+            noisySamples.append(CursorSample(time: t, x: 0.2 + CGFloat(t) * 0.3 + jitter, y: 0.5 + jitter, isPressed: i == 15))
+        }
+        let smoothed = CursorSmoother.smooth(noisySamples, strength: 0.8)
+        func totalVariation(_ s: [CursorSample]) -> CGFloat {
+            zip(s, s.dropFirst()).reduce(0) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
+        }
+        precondition(totalVariation(smoothed) < totalVariation(noisySamples) * 0.55, "CursorSmoother must visibly reduce cursor jitter")
+
+        // 3b. Multi-segment Pause/Resume cursor assembly eliminates startup lag & pause drift.
+        let segTel1 = CursorSegmentTelemetry(
+            samples: [CursorSample(time: 0.15, x: 0.1, y: 0.2, isPressed: false), CursorSample(time: 1.15, x: 0.4, y: 0.5, isPressed: true)],
+            clicks: [ClickEvent(time: 1.15, x: 0.4, y: 0.5)],
+            recordedDuration: 2.15
+        )
+        let segTel2 = CursorSegmentTelemetry(
+            samples: [CursorSample(time: 0.25, x: 0.6, y: 0.7, isPressed: false), CursorSample(time: 1.25, x: 0.8, y: 0.3, isPressed: true)],
+            clicks: [ClickEvent(time: 1.25, x: 0.8, y: 0.3)],
+            recordedDuration: 3.25
+        )
+        let assembled = CursorTelemetry.assemble(
+            segments: [
+                (telemetry: segTel1, mediaDuration: 2.0, videoStartOffset: 0.0),
+                (telemetry: segTel2, mediaDuration: 3.0, videoStartOffset: 0.0)
+            ],
+            sourceWidth: 1280,
+            sourceHeight: 720,
+            cursorHiddenInVideo: true
+        )
+        precondition(assembled.clicks.count == 2
+                     && abs(assembled.clicks[0].time - 1.0) < 0.001
+                     && abs(assembled.clicks[1].time - 3.0) < 0.001,
+                     "Assembled clicks across pause must align to media durations without drift: \(assembled.clicks)")
+
+        // 4. Smart Zoom auto-generation & smoothstep camera ramp + velocity for Motion Blur.
+        let telemetry = CursorTelemetry(
+            samples: noisySamples,
+            clicks: [ClickEvent(time: 0.5, x: 0.35, y: 0.5)],
+            sourceWidth: 320,
+            sourceHeight: 180,
+            cursorHiddenInVideo: true
+        )
+        telemetry.save(alongside: source)
+        precondition(CursorTelemetry.load(alongside: source) == telemetry, "Telemetry sidecar round-trip failed")
+        let zooms = StudioTimelineEngine.autoGenerateSmartZooms(from: telemetry, duration: 2.0, defaultScale: 2.0)
+        precondition(zooms.count == 1 && zooms[0].start < 0.5 && zooms[0].end > 0.5, "Auto Smart Zoom: \(zooms)")
+        let camAtPeak = StudioTimelineEngine.cameraState(at: 0.6, segments: zooms, smoothedSamples: smoothed)
+        let camRamping = StudioTimelineEngine.cameraState(at: zooms[0].start + 0.15, segments: zooms, smoothedSamples: smoothed)
+        precondition(camAtPeak.scale > 1.8 && camRamping.velocity > 0.005, "Camera peak=\(camAtPeak.scale), ramp vel=\(camRamping.velocity)")
+
+        // 5. Multi-cut timeline calculation (2.0s clip with 0.4s middle cut -> 1.6s output).
+        let cut = StudioCutRange(start: 0.8, end: 1.2)
+        let kept = StudioTimelineEngine.keptSourceRanges(duration: 2.0, trimStart: 0, trimEnd: 2.0, cuts: [cut])
+        precondition(kept.count == 2 && abs(StudioTimelineEngine.totalKeptDuration(ranges: kept) - 1.6) < 0.01)
+        precondition(abs(StudioTimelineEngine.sourceTime(forOutputTime: 1.0, keptRanges: kept) - 1.4) < 0.01, "Source time must jump cleanly across middle cut")
+
+        // 6. Full Studio Mode MP4 + GIF render (9:16 vertical TikTok/Reels background + Smart Zoom + Motion Blur + Smooth Cursor + Click Ripple + Middle Cut + Mixed Audio).
+        var studio = StudioEditConfig()
+        studio.trimStart = 0
+        studio.trimEnd = 2.0
+        studio.cuts = [cut]
+        studio.includesAudio = true
+        studio.background = BackgroundConfig(enabled: true, fill: BuiltInBackground.all[0].fill, padding: 32, cornerRadius: 12, shadowRadius: 16, aspectRatio: .ratio9x16)
+        studio.zoomSegments = zooms
+        studio.cursorEnabled = true
+        studio.cursorStyle = .arrow
+        studio.cursorSize = 1.5
+        studio.cursorSmoothing = 0.7
+        studio.clickEnabled = true
+        studio.motionBlurIntensity = 0.5
+        studio.outputFrameRate = 15
+
+        let studioMP4 = folder.appendingPathComponent("studio-vertical.mp4")
+        let studioProgress = ProgressBox()
+        try await StudioVideoRenderer.exportStudioMovie(
+            from: joined, config: studio, telemetry: telemetry, fileType: .mp4, to: studioMP4
+        ) { studioProgress.value = $0 }
+        precondition(studioProgress.value == 1)
+        let studioAsset = AVURLAsset(url: studioMP4)
+        let studioDur = try await studioAsset.load(.duration).seconds
+        let studioSize = try await studioAsset.loadTracks(withMediaType: .video).first!.load(.naturalSize)
+        let studioAudio = try await studioAsset.loadTracks(withMediaType: .audio).count
+        precondition(abs(studioDur - 1.6) < 0.25, "Studio MP4 cut duration: \(studioDur)s")
+        precondition(studioSize.height > studioSize.width && abs(studioSize.width / studioSize.height - 9.0 / 16.0) < 0.03, "Studio 9:16 size: \(studioSize)")
+        precondition(studioAudio == 1, "Studio MP4 must preserve single mixed audio track across cuts")
+
+        let studioGIF = folder.appendingPathComponent("studio.gif")
+        try await StudioVideoRenderer.exportStudioGIF(
+            from: joined, config: studio, telemetry: telemetry, frameRate: 8, maxWidth: 180, to: studioGIF
+        )
+        let studioGIFFrames = CGImageSourceCreateWithURL(studioGIF as CFURL, nil).map(CGImageSourceGetCount) ?? 0
+        precondition(studioGIFFrames >= 4, "Studio GIF frames: \(studioGIFFrames)")
+
+        print("PASS: recording geometry, Pause/Resume segment concat, MP4/MOV/GIF export, cursor smoothing, Smart Zooms, multi-cut timeline, Studio Mode 9:16 video & GIF rendering with motion blur and mixed audio")
     }
 }
 

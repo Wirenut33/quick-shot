@@ -34,7 +34,7 @@ nonisolated enum VideoExporter {
     /// Writes the trimmed recording as a QuickTime movie without re-encoding the video.
     /// Several audio tracks, such as system audio and the microphone, are mixed into one,
     /// because many players and web apps play only the first.
-    @concurrent nonisolated static func exportMovie(from source: URL, edit: VideoEdit, to destination: URL) async throws {
+    @concurrent nonisolated static func exportMovie(from source: URL, edit: VideoEdit, to destination: URL, fileType: AVFileType = .mov) async throws {
         let asset = AVURLAsset(url: source)
         let range = try await timeRange(of: asset, start: edit.start, end: edit.end)
         guard let sourceVideo = try await asset.loadTracks(withMediaType: .video).first else { throw VideoExportError.noVideo }
@@ -103,12 +103,104 @@ nonisolated enum VideoExporter {
         }
         try? FileManager.default.removeItem(at: destination)
         do {
-            try await session.export(to: destination, as: .mov)
+            try await session.export(to: destination, as: fileType)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             throw VideoExportError.failed(error.localizedDescription)
         }
+    }
+
+    /// Concatenates finalized Pause/Resume recording segments into one seamless movie,
+    /// reusing the same static-frame-hold and multi-track audio-mixing guarantees.
+    @concurrent nonisolated static func concatenateSegments(_ segments: [URL], to destination: URL) async throws {
+        guard !segments.isEmpty else { throw VideoExportError.noVideo }
+        if segments.count == 1 {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.copyItem(at: segments[0], to: destination)
+            return
+        }
+
+        let composition = AVMutableComposition()
+        guard let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw VideoExportError.failed("Could not prepare segment composition.")
+        }
+
+        var audioCompTracks: [AVMutableCompositionTrack] = []
+        var cursor = CMTime.zero
+
+        for segURL in segments {
+            let asset = AVURLAsset(url: segURL)
+            let segDuration = try await asset.load(.duration)
+            guard segDuration.seconds >= 0.02,
+                  let sourceVideo = try await asset.loadTracks(withMediaType: .video).first else { continue }
+            let trackRange = try await sourceVideo.load(.timeRange)
+            guard !trackRange.isEmpty else { continue }
+            let frameLength = CMTimeMinimum(CMTime(value: 1, timescale: 60), trackRange.duration)
+            let firstFrame = CMTimeRange(start: trackRange.start, duration: frameLength)
+            let lastFrame = CMTimeRange(start: trackRange.end - frameLength, duration: frameLength)
+
+            func hold(_ frame: CMTimeRange, at start: CMTime, for length: CMTime) throws {
+                guard length > CMTime(value: 1, timescale: 1_000) else { return }
+                try compVideo.insertTimeRange(frame, of: sourceVideo, at: start)
+                compVideo.scaleTimeRange(CMTimeRange(start: start, duration: frame.duration), toDuration: length)
+            }
+
+            let segRange = CMTimeRange(start: .zero, duration: segDuration)
+            let videoRange = trackRange.intersection(segRange)
+            if videoRange.isEmpty {
+                try hold(firstFrame, at: cursor, for: segDuration)
+            } else {
+                let lead = videoRange.start
+                try hold(firstFrame, at: cursor, for: lead)
+                try compVideo.insertTimeRange(videoRange, of: sourceVideo, at: cursor + lead)
+                let covered = videoRange.end
+                try hold(lastFrame, at: cursor + covered, for: segDuration - covered)
+            }
+            compVideo.preferredTransform = try await sourceVideo.load(.preferredTransform)
+
+            let segAudio = try await asset.loadTracks(withMediaType: .audio)
+            for (idx, sourceAudio) in segAudio.enumerated() {
+                while audioCompTracks.count <= idx {
+                    guard let t = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { break }
+                    audioCompTracks.append(t)
+                }
+                guard idx < audioCompTracks.count else { continue }
+                let aRange = try await sourceAudio.load(.timeRange).intersection(segRange)
+                if !aRange.isEmpty {
+                    try audioCompTracks[idx].insertTimeRange(aRange, of: sourceAudio, at: cursor + aRange.start)
+                }
+            }
+            cursor = cursor + segDuration
+        }
+
+        guard cursor.seconds >= 0.02 else { throw VideoExportError.emptyRange }
+
+        var mixedFile: URL?
+        defer { if let mixedFile { try? FileManager.default.removeItem(at: mixedFile) } }
+        if audioCompTracks.count > 1 {
+            let mixed = FileManager.default.temporaryDirectory.appendingPathComponent("QuickShot-concat-mix-\(UUID().uuidString).m4a")
+            mixedFile = mixed
+            try await mixAudio(audioCompTracks, of: composition, to: mixed)
+            audioCompTracks.forEach { composition.removeTrack($0) }
+            let mixedAsset = AVURLAsset(url: mixed)
+            if let mixedTrack = try await mixedAsset.loadTracks(withMediaType: .audio).first,
+               let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let mixedRange = try await mixedTrack.load(.timeRange)
+                try audio.insertTimeRange(CMTimeRange(start: .zero, duration: CMTimeMinimum(mixedRange.duration, cursor)),
+                                          of: mixedTrack, at: .zero)
+            }
+        }
+
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            throw VideoExportError.failed("Could not assemble recording segments.")
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try await session.export(to: destination, as: .mov)
+    }
+
+    nonisolated static func mixAudioPublic(_ tracks: [AVAssetTrack], of asset: AVAsset, to url: URL) async throws {
+        try await mixAudio(tracks, of: asset, to: url)
     }
 
     /// Mixes audio tracks into a single AAC track, the way a listener hears them together.
@@ -149,6 +241,7 @@ nonisolated enum VideoExporter {
                 throw CancellationError()
             }
             while !input.isReadyForMoreMediaData {
+                if writer.status == .failed || writer.status == .cancelled { break }
                 try await Task.sleep(nanoseconds: 2_000_000)
             }
             guard input.append(buffer) else { break }

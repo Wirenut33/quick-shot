@@ -95,7 +95,11 @@ struct WelcomeView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     VStack(spacing: 8) {
-                        ShortcutList(shortcuts: $drafts, plain: true)
+                        ShortcutList(
+                            shortcuts: $drafts,
+                            actions: [.allInOne, .fullScreen, .selection, .window, .text, .recordScreen, .recordSelection],
+                            plain: true
+                        )
                     }
                     .padding(.top, 2)
                 }
