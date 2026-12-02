@@ -165,8 +165,96 @@ struct CaptureTests {
         document.add(AnnotationMark(kind: .redact, start: CGPoint(x: 20, y: 60), end: CGPoint(x: 880, y: 170), style: AnnotationStyle(color: .black)))
         let redacted = try TextRecognizer.recognize(document.renderedImage()!.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
         precondition(!redacted.contains("48213") && !redacted.lowercased().contains("invoice"), "Redacted text leaked: \(redacted)")
+        precondition(TextRecognizer.supportedLanguages().count >= 10, "macOS Vision must advertise supported OCR languages")
 
-        print("PASS: mixed-scale capture geometry, shortcut encoding and validation, settings persistence, bookmark fallback, collision-safe names, text recognition, redaction holds against recognition")
+        // MARK: Upgrade migration & post-capture route precedence
+        func makeMigratedSettings(welcome: Bool, annotate: Bool?, collect: Bool) -> AppSettings {
+            let s = "QuickShotMigrate-\(UUID().uuidString)"
+            let d = UserDefaults(suiteName: s)!
+            d.set(welcome, forKey: "welcomeCompleted")
+            if let annotate { d.set(annotate, forKey: "annotateMode") }
+            d.set(collect, forKey: "collectSnapshots")
+            let settings = AppSettings(defaults: d)
+            d.removePersistentDomain(forName: s)
+            return settings
+        }
+        // Fresh install defaults to Quick Access Overlay + auto-copy.
+        precondition(makeMigratedSettings(welcome: false, annotate: nil, collect: false).postCaptureRoute() == .quickAccessOverlay(alsoCopy: true))
+        // Upgrading users keep exact Annotate -> Collect -> Copy precedence.
+        precondition(makeMigratedSettings(welcome: true, annotate: true, collect: false).postCaptureRoute() == .annotate)
+        precondition(makeMigratedSettings(welcome: true, annotate: false, collect: false).postCaptureRoute() == .copy)
+        precondition(makeMigratedSettings(welcome: true, annotate: false, collect: true).postCaptureRoute() == .collect)
+        precondition(makeMigratedSettings(welcome: true, annotate: true, collect: true).postCaptureRoute() == .annotate)
+        precondition(makeMigratedSettings(welcome: false, annotate: false, collect: false).postCaptureRoute(override: .pin) == .pin)
+
+        // MARK: CodableColor legacy migration
+        let legacyRed = try JSONDecoder().decode(CodableColor.self, from: Data(#""Red""#.utf8))
+        let legacyBlue = try JSONDecoder().decode(CodableColor.self, from: Data(#""Blue""#.utf8))
+        precondition(legacyRed == .red && legacyBlue == .blue, "Legacy AnnotationColor strings must decode cleanly")
+        let customColor = CodableColor(hex: "#336699")!
+        let roundTrippedColor = try JSONDecoder().decode(CodableColor.self, from: JSONEncoder().encode(customColor))
+        precondition(roundTrippedColor == customColor && roundTrippedColor.hexString == "#336699")
+
+        // MARK: URL Scheme parser & security guards
+        precondition(URLSchemeParser.parse(URL(string: "quickshot://all-in-one?x=10&y=20&width=300&height=200&display=1")!)
+                     == .success(.allInOne(rect: URLCaptureRect(x: 10, y: 20, width: 300, height: 200), display: 1)))
+        precondition(URLSchemeParser.parse(URL(string: "quickshot://capture-area?action=annotate")!)
+                     == .success(.captureArea(rect: nil, display: nil, action: .annotate)))
+        precondition(URLSchemeParser.parse(URL(string: "quickshot://open-settings?tab=recording")!)
+                     == .success(.openSettings(tab: .recording)))
+        precondition(URLSchemeParser.parse(URL(string: "quickshot://scrolling-capture?start=true&autoscroll=true")!)
+                     == .success(.scrollingCapture(rect: nil, display: nil, start: true, autoscroll: true)))
+        if case .failure(.unsafeFilePath) = URLSchemeParser.parse(URL(string: "quickshot://pin?filepath=/tmp/../etc/passwd.png")!) {} else {
+            preconditionFailure("Path traversal must be rejected")
+        }
+        if case .failure(.unsafeFilePath) = URLSchemeParser.parse(URL(string: "quickshot://open-annotate?filepath=https://evil.example/a.png")!) {} else {
+            preconditionFailure("Remote URL schemes in filepath must be rejected")
+        }
+        if case .failure(.unsafeFilePath) = URLSchemeParser.parse(URL(string: "quickshot://pin?filepath=/tmp/script.sh")!) {} else {
+            preconditionFailure("Non-image extensions must be rejected")
+        }
+        if case .failure(.unsupportedScheme) = URLSchemeParser.parse(URL(string: "https://cleanshot.com/features")!) {} else {
+            preconditionFailure("Non-quickshot schemes must be rejected")
+        }
+        let throttler = URLSchemeThrottler(cooldown: 0.5)
+        let t0 = Date()
+        precondition(throttler.shouldAccept(at: t0) && !throttler.shouldAccept(at: t0.addingTimeInterval(0.1)) && throttler.shouldAccept(at: t0.addingTimeInterval(0.6)))
+
+        // MARK: Capture History & privacy-safe redaction replacement
+        let historyDir = FileManager.default.temporaryDirectory.appendingPathComponent("QuickShotHistoryTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: historyDir) }
+        let history = CaptureHistoryStore(directory: historyDir)
+        let rawImg = ScreenshotImage.make(from: rendered.cgImage!)
+        let oldDate = Date().addingTimeInterval(-10 * 24 * 60 * 60)
+        _ = history.recordScreenshot(rawImg, title: "Old Shot", ocrText: "stale", retentionDays: 30, now: oldDate)
+        let recent = history.recordScreenshot(rawImg, title: "Invoice Shot", ocrText: "Invoice 48213", retentionDays: 7)!
+        precondition(history.items.count == 1 && history.items[0].id == recent.id, "Retention pruning must expire shots older than 7 days")
+        precondition(history.filtered(by: .screenshots, query: "48213").count == 1)
+        // Replace with redacted image clears OCR text and marks redacted.
+        let redactedImg = document.renderedImage()!
+        let replaced = history.replaceScreenshot(id: recent.id, with: redactedImg, isRedacted: true)!
+        precondition(replaced.isRedacted && replaced.ocrText == nil)
+        let storedDiskImg = NSImage(contentsOf: history.fileURL(for: replaced))!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+        let diskOCR = try TextRecognizer.recognize(storedDiskImg)
+        precondition(!diskOCR.contains("48213"), "History file must hold the redacted image, not the raw unredacted original")
+        history.markClosedOverlay(recent.id)
+        precondition(history.popRecentlyClosed()?.id == recent.id)
+
+        // MARK: Background presets & Auto Balance
+        precondition(BuiltInBackground.all.count == 20, "CleanShot parity includes 20 curated backgrounds")
+        let sq = CanvasAspectRatio.ratio1x1.outputSize(for: CGSize(width: 400, height: 200), padding: 50)
+        precondition(sq == CGSize(width: 500, height: 500), "1:1 aspect ratio output: \(sq)")
+        // Asymmetric border: 10px white left margin, 70px white right margin -> Auto Balance adds ~60px left.
+        let asym = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 200, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: asym)
+        NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 200, height: 100).fill()
+        NSColor.black.setFill(); NSRect(x: 10, y: 20, width: 120, height: 60).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let balance = BackgroundRenderer.computeAutoBalance(for: asym.cgImage!)
+        precondition(balance.insetLeft >= 40 && balance.insetRight == 0, "Auto Balance should compensate asymmetric left margin: \(balance)")
+
+        print("PASS: mixed-scale capture geometry, shortcut encoding and validation, settings persistence, upgrade migration, URL scheme security, history retention & redaction safety, background auto-balance, text recognition")
     }
 }
 

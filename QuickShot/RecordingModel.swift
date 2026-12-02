@@ -8,15 +8,24 @@ import Foundation
 import UniformTypeIdentifiers
 
 /// The file a recording is exported as.
-nonisolated enum VideoFormat: String, CaseIterable, Identifiable {
-    case mov, gif
+nonisolated enum VideoFormat: String, CaseIterable, Identifiable, Codable, Sendable {
+    case mp4, mov, gif
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .mp4: return "MP4 (H.264)"
         case .mov: return "Movie (MOV)"
         case .gif: return "Animated GIF"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .mp4: return "MP4"
+        case .mov: return "MOV"
+        case .gif: return "GIF"
         }
     }
 
@@ -24,10 +33,91 @@ nonisolated enum VideoFormat: String, CaseIterable, Identifiable {
 
     var contentType: UTType {
         switch self {
+        case .mp4: return .mpeg4Movie
         case .mov: return .quickTimeMovie
         case .gif: return .gif
         }
     }
+
+    var isMovie: Bool { self == .mp4 || self == .mov }
+}
+
+nonisolated enum RecordingResolution: String, CaseIterable, Identifiable, Codable, Sendable {
+    case native = "Native"
+    case p1080 = "1080p"
+    case p720 = "720p"
+
+    var id: String { rawValue }
+
+    var maxHeight: Int? {
+        switch self {
+        case .native: return nil
+        case .p1080: return 1080
+        case .p720: return 720
+        }
+    }
+}
+
+nonisolated enum RecordingQuality: String, CaseIterable, Identifiable, Codable, Sendable {
+    case low = "Low"
+    case medium = "Medium"
+    case high = "High"
+    case maximum = "Maximum"
+
+    var id: String { rawValue }
+
+    var bitsPerPixelFactor: Double {
+        switch self {
+        case .low: return 0.08
+        case .medium: return 0.14
+        case .high: return 0.22
+        case .maximum: return 0.34
+        }
+    }
+}
+
+nonisolated enum RecordingOptions {
+    static let frameRates = [15, 24, 30, 60]
+    static let defaultFrameRate = 30
+}
+
+nonisolated enum CameraShape: String, CaseIterable, Identifiable, Codable, Sendable {
+    case circle = "Circle"
+    case roundedRect = "Rounded"
+    case square = "Square"
+    case pill = "Vertical"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum ClickHighlightStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case outline = "Outline"
+    case filled = "Filled"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum KeystrokePosition: String, CaseIterable, Identifiable, Codable, Sendable {
+    case bottomCenter = "Bottom Center"
+    case bottomLeft = "Bottom Left"
+    case bottomRight = "Bottom Right"
+    case topCenter = "Top Center"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum KeystrokeAppearance: String, CaseIterable, Identifiable, Codable, Sendable {
+    case dark = "Dark"
+    case light = "Light"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum KeystrokeFilter: String, CaseIterable, Identifiable, Codable, Sendable {
+    case allKeys = "All Keys"
+    case shortcutsOnly = "Shortcuts Only"
+
+    var id: String { rawValue }
 }
 
 /// The choices the editor offers for GIF export. GIFs grow quickly, so the defaults
@@ -47,12 +137,19 @@ nonisolated enum GIFOptions {
 /// Pure layout and timing rules for recording and export, kept apart so they can be tested.
 nonisolated enum RecordingGeometry {
     /// H.264 needs even dimensions. Never smaller than 2×2.
-    static func pixelSize(points: CGSize, scale: CGFloat) -> (width: Int, height: Int) {
+    static func pixelSize(points: CGSize, scale: CGFloat, maxHeight: Int? = nil) -> (width: Int, height: Int) {
+        var rawW = points.width * max(scale, 1)
+        var rawH = points.height * max(scale, 1)
+        if let maxHeight, rawH > CGFloat(maxHeight), rawH > 0 {
+            let factor = CGFloat(maxHeight) / rawH
+            rawW *= factor
+            rawH = CGFloat(maxHeight)
+        }
         func even(_ value: CGFloat) -> Int {
-            let pixels = Int((value * max(scale, 1)).rounded())
+            let pixels = Int(value.rounded())
             return max(2, pixels - pixels % 2)
         }
-        return (even(points.width), even(points.height))
+        return (even(rawW), even(rawH))
     }
 
     /// A selection in display points, snapped to whole points and kept on the display.
@@ -81,11 +178,27 @@ nonisolated enum RecordingGeometry {
     /// The camera bubble starts in the bottom-right corner of the recorded area, inset so
     /// it does not touch the edge, and shrinks to fit a small area. It is never larger than
     /// the area, so it is always fully recorded.
-    static func cameraBubbleFrame(in region: CGRect, preferredDiameter: CGFloat = 180, inset: CGFloat = 24) -> CGRect {
+    static func cameraBubbleFrame(
+        in region: CGRect,
+        preferredDiameter: CGFloat = 180,
+        inset: CGFloat = 24,
+        shape: CameraShape = .circle
+    ) -> CGRect {
         let fit = min(region.width, region.height)
         let diameter = min(fit, max(60, min(preferredDiameter, fit * 0.4)))
-        let margin = min(inset, max(0, (min(region.width, region.height) - diameter) / 2))
-        return CGRect(x: region.maxX - diameter - margin, y: region.minY + margin, width: diameter, height: diameter)
+        let width: CGFloat
+        let height: CGFloat
+        switch shape {
+        case .circle, .square:
+            width = diameter; height = diameter
+        case .roundedRect:
+            width = min(region.width, diameter * 1.33); height = diameter
+        case .pill:
+            width = min(region.width, diameter * 0.72); height = min(region.height, diameter * 1.15)
+        }
+        let marginX = min(inset, max(0, (region.width - width) / 2))
+        let marginY = min(inset, max(0, (region.height - height) / 2))
+        return CGRect(x: region.maxX - width - marginX, y: region.minY + marginY, width: width, height: height)
     }
 
     /// The size of each GIF frame: the recording's aspect ratio, no wider than `maxWidth`,
@@ -107,9 +220,6 @@ nonisolated enum RecordingGeometry {
     }
 
     /// How long a GIF frame shown from `start` to `end` (seconds into the clip) is held.
-    /// GIF delays are whole hundredths of a second, so the boundaries are rounded rather
-    /// than each delay: rounding every 1/15 s frame to 0.07 s would make a 10 s clip
-    /// play for 10.5 s.
     static func gifDelay(from start: Double, to end: Double) -> Double {
         let hundredths = Int((end * 100).rounded()) - Int((start * 100).rounded())
         return Double(max(1, hundredths)) / 100

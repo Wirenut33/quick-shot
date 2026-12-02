@@ -22,8 +22,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let settings = AppSettings.shared
     private let screenshotManager = ScreenshotManager()
     private let collection = SnapshotCollection()
+    private let history = CaptureHistoryStore()
+    private let urlThrottler = URLSchemeThrottler()
     private let loginItemManager = LoginItemManager.shared
     private var collectionWindow: SnapshotCollectionWindowController?
+    private var historyWindow: CaptureHistoryWindowController?
     private var settingsWindow: HostedWindowController?
     private var welcomeWindow: HostedWindowController?
     private var annotationWindows: [AnnotationWindowController] = []
@@ -66,7 +69,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         setStatusIcon(symbolName: "camera.viewfinder", description: "QuickShot")
         statusItem.menu = createMenuIfNeeded()
         collection.onChange = { [weak self] in self?.refreshMenuState() }
+        history.onChange = { [weak self] in self?.refreshMenuState() }
+        history.pruneExpired(retentionDays: settings.historyRetentionDays)
         AppCommands.showWelcome = { [weak self] in self?.showWelcome() }
+        AppCommands.openHistory = { [weak self] in self?.showHistory() }
+        AppCommands.clearHistory = { [weak self] in self?.history.clearAll() }
+        AppCommands.historySummary = { [weak self] in
+            guard let self else { return "" }
+            return "\(self.history.items.count) items · \(ByteCountFormatter.string(fromByteCount: self.history.totalStorageBytes, countStyle: .file))"
+        }
         recordingController.onStateChange = { [weak self] in self?.recordingStateChanged() }
         recordingController.onInterrupted = { [weak self] in self?.stopRecording() }
         RecordingController.removeLeftovers()
@@ -271,6 +282,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showSettings() {
+        openSettings(tab: nil)
+    }
+
+    func openSettings(tab: SettingsTab?) {
+        if let tab { SettingsNavigation.shared.selectedTab = tab }
         if settingsWindow == nil {
             settingsWindow = HostedWindowController(
                 title: "QuickShot Settings",
@@ -278,6 +294,148 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             )
         }
         settingsWindow?.present()
+    }
+
+    @objc func showHistory() {
+        if historyWindow == nil {
+            historyWindow = CaptureHistoryWindowController(
+                store: history,
+                actions: CaptureHistoryActions(
+                    restoreOverlay: { [weak self] item in self?.restoreHistoryItem(item) },
+                    openEditor: { [weak self] item in self?.openHistoryItemInEditor(item) },
+                    pin: { [weak self] item in self?.pinHistoryItem(item) },
+                    copy: { [weak self] item in self?.copyHistoryItem(item) },
+                    saveAs: { [weak self] item in self?.saveHistoryItemAs(item) },
+                    share: { [weak self] item, view in self?.shareHistoryItem(item, from: view) }
+                )
+            )
+        }
+        historyWindow?.present()
+    }
+
+    private func restoreHistoryItem(_ item: HistoryItem) {
+        openHistoryItemInEditor(item)
+    }
+
+    private func openHistoryItemInEditor(_ item: HistoryItem) {
+        let url = history.fileURL(for: item)
+        if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
+            openEditor(for: image)
+        } else if item.kind == .recording || item.kind == .gif {
+            openVideoEditor(for: url)
+        }
+    }
+
+    private func pinHistoryItem(_ item: HistoryItem) {
+        openHistoryItemInEditor(item)
+    }
+
+    private func copyHistoryItem(_ item: HistoryItem) {
+        let url = history.fileURL(for: item)
+        if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
+            if screenshotManager.copyToClipboard(image) { confirm("Copied from history") }
+        } else {
+            let pbItem = NSPasteboardItem()
+            pbItem.setString(url.absoluteString, forType: .fileURL)
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.writeObjects([pbItem]) { confirm("Copied file from history") }
+        }
+    }
+
+    private func saveHistoryItemAs(_ item: HistoryItem) {
+        let source = history.fileURL(for: item)
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = item.fileName
+        panel.directoryURL = settings.saveFolderURL
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.copyItem(at: source, to: dest)) != nil {
+                confirm("Saved \(dest.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+            }
+        }
+    }
+
+    private func shareHistoryItem(_ item: HistoryItem, from view: NSView?) {
+        let url = history.fileURL(for: item)
+        guard let targetView = view ?? historyWindow?.window?.contentView else { return }
+        let picker = NSSharingServicePicker(items: [url])
+        picker.show(relativeTo: targetView.bounds, of: targetView, preferredEdge: .minY)
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        if url.isFileURL, url.pathExtension.lowercased() == "quickshot" {
+            // Project opening wired in Pillar 3.
+            return
+        }
+        guard urlThrottler.shouldAccept() else { return }
+        switch URLSchemeParser.parse(url) {
+        case .failure(let error):
+            HUD.show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
+        case .success(let command):
+            executeURLCommand(command)
+        }
+    }
+
+    private func executeURLCommand(_ command: URLSchemeCommand) {
+        switch command {
+        case .openSettings(let tab):
+            openSettings(tab: tab)
+        case .openHistory:
+            showHistory()
+        case .openFromClipboard:
+            if let image = NSImage(pasteboard: .general) {
+                openEditor(for: image)
+            } else {
+                HUD.show("No image on clipboard", symbol: "doc.on.clipboard")
+            }
+        case .openAnnotate(let fileURL):
+            if let fileURL, let image = NSImage(contentsOf: fileURL) {
+                openEditor(for: image)
+            } else {
+                openAnnotateFilePicker()
+            }
+        case .captureFullscreen:
+            capture(.fullScreen, afterMenu: false)
+        case .captureArea:
+            capture(.selection, afterMenu: false)
+        case .captureWindow:
+            capture(.window, afterMenu: false)
+        case .captureText(let fileURL, _, _, let keepLineBreaks):
+            if let fileURL {
+                let options = OCROptions(languageCode: settings.ocrLanguageCode, keepLineBreaks: keepLineBreaks ?? settings.ocrKeepLineBreaks)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let text = try? await TextRecognizer.recognizeFile(at: fileURL, options: options), !text.isEmpty {
+                        _ = self.screenshotManager.copyToClipboard(text)
+                        self.confirm("Copied text: \(Self.preview(of: text))", symbol: "text.viewfinder")
+                    } else {
+                        HUD.show("No text found", symbol: "text.magnifyingglass")
+                    }
+                }
+            } else {
+                capture(.text, afterMenu: false)
+            }
+        case .selfTimer(_, _, let seconds, _, _):
+            if let seconds { settings.captureDelay = TimedCapture.delays.contains(seconds) ? seconds : settings.captureDelay }
+            startTimedCapture(.selection)
+        case .recordScreen:
+            capture(.recordScreen, afterMenu: false)
+        default:
+            // Remaining actions wired in Pillars 1-3.
+            break
+        }
+    }
+
+    private func openAnnotateFilePicker() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url, let image = NSImage(contentsOf: url) {
+            openEditor(for: image)
+        }
     }
 
     @objc private func showCollection() {

@@ -34,7 +34,7 @@ nonisolated enum VideoExporter {
     /// Writes the trimmed recording as a QuickTime movie without re-encoding the video.
     /// Several audio tracks, such as system audio and the microphone, are mixed into one,
     /// because many players and web apps play only the first.
-    @concurrent nonisolated static func exportMovie(from source: URL, edit: VideoEdit, to destination: URL) async throws {
+    @concurrent nonisolated static func exportMovie(from source: URL, edit: VideoEdit, to destination: URL, fileType: AVFileType = .mov) async throws {
         let asset = AVURLAsset(url: source)
         let range = try await timeRange(of: asset, start: edit.start, end: edit.end)
         guard let sourceVideo = try await asset.loadTracks(withMediaType: .video).first else { throw VideoExportError.noVideo }
@@ -103,7 +103,7 @@ nonisolated enum VideoExporter {
         }
         try? FileManager.default.removeItem(at: destination)
         do {
-            try await session.export(to: destination, as: .mov)
+            try await session.export(to: destination, as: fileType)
         } catch is CancellationError {
             throw CancellationError()
         } catch {

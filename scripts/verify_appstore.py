@@ -22,7 +22,7 @@ ALLOWED_ENTITLEMENTS = {
     "com.apple.application-identifier",
     "com.apple.developer.team-identifier",
 }
-FORBIDDEN_STRINGS = (b"/usr/sbin/screencapture", b"SUFeedURL", b"SPUStandardUpdaterController")
+FORBIDDEN_STRINGS = (b"/usr/sbin/screencapture", b"SUFeedURL", b"SPUStandardUpdaterController", b"CGEventPost")
 
 
 def validate_entitlements(entitlements: dict) -> None:
@@ -51,6 +51,10 @@ def validate_info(info: dict) -> None:
             raise ValueError(f"Missing {key}")
     if info.get("LSMinimumSystemVersion") != "15.0":
         raise ValueError("Unexpected minimum OS")
+    url_types = info.get("CFBundleURLTypes") or []
+    schemes = [s for entry in url_types for s in (entry.get("CFBundleURLSchemes") or [])]
+    if "quickshot" not in schemes:
+        raise ValueError("Missing quickshot URL scheme registration in Info.plist")
 
 
 def png_size(path: Path) -> tuple[int, int]:

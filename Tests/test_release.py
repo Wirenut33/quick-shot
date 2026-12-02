@@ -64,14 +64,16 @@ class ReleaseTests(unittest.TestCase):
         info = {"CFBundleIdentifier": "com.michaelmorale.QuickShot", "ITSAppUsesNonExemptEncryption": False,
                 "LSApplicationCategoryType": "public.app-category.utilities",
                 "NSHumanReadableCopyright": "Copyright", "LSMinimumSystemVersion": "15.0",
-                "NSCameraUsageDescription": "Camera bubble", "NSMicrophoneUsageDescription": "Voice-over"}
+                "NSCameraUsageDescription": "Camera bubble", "NSMicrophoneUsageDescription": "Voice-over",
+                "CFBundleURLTypes": [{"CFBundleURLSchemes": ["quickshot"]}]}
         appstore.validate_info(info)
         for bad in [{**info, "SUFeedURL": "https://example.com/appcast.xml"},
                     {**info, "CFBundleIdentifier": "com.quickshot.QuickShot"},
                     {**info, "NSHumanReadableCopyright": ""},
                     {**info, "NSMicrophoneUsageDescription": ""},
                     {key: value for key, value in info.items() if key != "NSCameraUsageDescription"},
-                    {key: value for key, value in info.items() if key != "ITSAppUsesNonExemptEncryption"}]:
+                    {key: value for key, value in info.items() if key != "ITSAppUsesNonExemptEncryption"},
+                    {key: value for key, value in info.items() if key != "CFBundleURLTypes"}]:
             with self.assertRaises(ValueError):
                 appstore.validate_info(bad)
         appstore.validate_icon(Path(__file__).parents[1] / "QuickShot/Assets.xcassets/AppIcon.appiconset")

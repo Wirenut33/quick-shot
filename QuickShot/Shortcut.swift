@@ -6,10 +6,9 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// A capture command the user can run from the menu or a global shortcut.
 /// A capture that starts after a short wait. Clicking QuickShot's menu closes any menu
 /// that is open in another app, so the wait gives the user time to open it again.
-enum TimedCapture {
+nonisolated enum TimedCapture {
     static let delays = [3, 5, 10]
     static let defaultDelay = 5
     /// Only these freeze the whole screen. A window capture leaves out menus.
@@ -21,22 +20,44 @@ enum TimedCapture {
     }
 }
 
-enum CaptureAction: String, CaseIterable, Identifiable, Codable {
+nonisolated enum CaptureAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case fullScreen, selection, window, text, recordScreen, recordSelection
+    case allInOne, previousArea, scrollingCapture, recordWindow
+    case toggleDesktopIcons, openHistory, restoreOverlay, toggleHideOverlays
+    case openFromClipboard, pinFromClipboard
 
     var id: String { rawValue }
 
     /// Starts (or stops) a video recording rather than taking a still capture.
-    var isRecording: Bool { self == .recordScreen || self == .recordSelection }
+    var isRecording: Bool { self == .recordScreen || self == .recordSelection || self == .recordWindow }
+
+    /// Core menu capture commands shown at the top of the status bar menu.
+    static var primaryCaptureActions: [CaptureAction] {
+        [.allInOne, .fullScreen, .selection, .previousArea, .window, .scrollingCapture, .text]
+    }
+
+    static var recordingActions: [CaptureAction] {
+        [.recordScreen, .recordSelection, .recordWindow]
+    }
 
     var title: String {
         switch self {
         case .fullScreen: return "Capture Full Screen"
-        case .selection: return "Capture Selection"
+        case .selection: return "Capture Area"
         case .window: return "Capture Window"
-        case .text: return "Capture Text"
-        case .recordScreen: return "Record Screen"
-        case .recordSelection: return "Record Selection"
+        case .text: return "Capture Text (OCR)"
+        case .recordScreen: return "Record Full Screen"
+        case .recordSelection: return "Record Area"
+        case .recordWindow: return "Record Window"
+        case .allInOne: return "All-In-One Mode"
+        case .previousArea: return "Capture Previous Area"
+        case .scrollingCapture: return "Scrolling Capture"
+        case .toggleDesktopIcons: return "Hide / Show Desktop Icons"
+        case .openHistory: return "Capture History"
+        case .restoreOverlay: return "Restore Recently Closed Overlay"
+        case .toggleHideOverlays: return "Hide / Show Overlays"
+        case .openFromClipboard: return "Annotate from Clipboard"
+        case .pinFromClipboard: return "Pin from Clipboard"
         }
     }
 
@@ -48,6 +69,16 @@ enum CaptureAction: String, CaseIterable, Identifiable, Codable {
         case .text: return "Copy the text or QR code in an area"
         case .recordScreen: return "Record the display under the pointer"
         case .recordSelection: return "Record an area or a window"
+        case .recordWindow: return "Record a single application window"
+        case .allInOne: return "Pick area, aspect ratio, and mode from one overlay"
+        case .previousArea: return "Repeat your last area selection"
+        case .scrollingCapture: return "Capture vertical or horizontal scrolling content"
+        case .toggleDesktopIcons: return "Cleanly hide or show desktop clutter"
+        case .openHistory: return "Browse and restore recent captures"
+        case .restoreOverlay: return "Bring back the last closed Quick Access card"
+        case .toggleHideOverlays: return "Temporarily hide active Quick Access cards"
+        case .openFromClipboard: return "Open the clipboard image in Annotate"
+        case .pinFromClipboard: return "Pin the clipboard image floating above all windows"
         }
     }
 
@@ -60,6 +91,16 @@ enum CaptureAction: String, CaseIterable, Identifiable, Codable {
         case .text: return 4
         case .recordScreen: return 5
         case .recordSelection: return 6
+        case .allInOne: return 7
+        case .previousArea: return 8
+        case .scrollingCapture: return 9
+        case .recordWindow: return 10
+        case .toggleDesktopIcons: return 11
+        case .openHistory: return 12
+        case .restoreOverlay: return 13
+        case .toggleHideOverlays: return 14
+        case .openFromClipboard: return 15
+        case .pinFromClipboard: return 16
         }
     }
 
@@ -69,13 +110,13 @@ enum CaptureAction: String, CaseIterable, Identifiable, Codable {
         case .fullScreen: return Shortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: [.command, .shift])
         case .selection: return Shortcut(keyCode: UInt32(kVK_ANSI_2), modifiers: [.command, .shift])
         case .recordSelection: return Shortcut(keyCode: UInt32(kVK_ANSI_5), modifiers: [.command, .shift, .option])
-        case .window, .text, .recordScreen: return nil
+        default: return nil
         }
     }
 }
 
 /// A key plus modifiers, stored independently of the keyboard layout.
-struct Shortcut: Codable, Equatable, Hashable {
+nonisolated struct Shortcut: Codable, Equatable, Hashable, Sendable {
     static let allowedModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     var keyCode: UInt32

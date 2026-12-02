@@ -113,7 +113,7 @@ final class VideoEditorModel: ObservableObject {
     var summary: String {
         var parts = [RecordingGeometry.timecode(selectedDuration) + (isTrimmed ? " of " + RecordingGeometry.timecode(duration) : "")]
         switch settings.videoFormat {
-        case .mov:
+        case .mp4, .mov:
             parts.append(hasAudio ? (includesAudio ? "with sound" : "no sound") : "no sound recorded")
         case .gif:
             parts.append("\(settings.gifFrameRate) fps, \(GIFOptions.widthTitle(settings.gifMaxWidth).lowercased())")
@@ -129,7 +129,7 @@ final class VideoEditorModel: ObservableObject {
     func export(_ request: ExportRequest) async throws -> URL {
         guard isLoaded else { throw VideoExportError.failed("The recording is still opening.") }
         let format = request.format
-        let edit = VideoEdit(start: trimStart, end: trimEnd, includesAudio: includesAudio && hasAudio && format == .mov)
+        let edit = VideoEdit(start: trimStart, end: trimEnd, includesAudio: includesAudio && hasAudio && format.isMovie)
         let key = ExportKey(edit: edit, request: request)
         if let lastExport, lastExport.key == key, FileManager.default.fileExists(atPath: lastExport.url.path) {
             return lastExport.url
@@ -139,14 +139,16 @@ final class VideoEditorModel: ObservableObject {
         let destination = folder.appendingPathComponent(baseName).appendingPathExtension(format.fileExtension)
 
         progress = format == .gif ? 0 : nil
-        statusMessage = format == .gif ? "Making GIF…" : "Exporting movie…"
+        statusMessage = format == .gif ? "Making GIF…" : "Exporting \(format.shortTitle)…"
         defer { progress = nil }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             exportFolders.append(folder)
             switch format {
+            case .mp4:
+                try await VideoExporter.exportMovie(from: sourceURL, edit: edit, to: destination, fileType: .mp4)
             case .mov:
-                try await VideoExporter.exportMovie(from: sourceURL, edit: edit, to: destination)
+                try await VideoExporter.exportMovie(from: sourceURL, edit: edit, to: destination, fileType: .mov)
             case .gif:
                 let relay = ProgressRelay { [weak self] fraction in self?.progress = fraction }
                 try await VideoExporter.exportGIF(
@@ -256,6 +258,7 @@ struct VideoEditorView: View {
             Spacer(minLength: 8)
 
             Picker("Format", selection: $settings.videoFormat) {
+                Text("MP4").tag(VideoFormat.mp4)
                 Text("MOV").tag(VideoFormat.mov)
                 Text("GIF").tag(VideoFormat.gif)
             }
