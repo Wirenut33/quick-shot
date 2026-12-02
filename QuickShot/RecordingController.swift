@@ -6,16 +6,17 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Runs a screen recording from start to finish: choose what to record, show the camera
-/// and a countdown, record until stopped, and hand back the movie.
+/// Runs a screen recording from start to finish with Pause/Resume segment stitching,
+/// 60Hz capture-relative Studio cursor telemetry, Keystrokes HUD, Custom Clicks overlay,
+/// multi-shape/fullscreen Camera Bubble, Hide Desktop Icons, and Direct-build DND hook.
 @MainActor
 final class RecordingController {
     enum State: Equatable {
         case idle
-        /// Asking for permission or waiting for the user to choose an area.
         case preparing
         case countingDown
         case recording(since: Date)
+        case paused(accumulated: TimeInterval)
         case finishing
     }
 
@@ -23,19 +24,27 @@ final class RecordingController {
         didSet { if state != oldValue { onStateChange?() } }
     }
     var onStateChange: (() -> Void)?
-    /// The system ended the recording, for example from its screen-sharing indicator.
     var onInterrupted: (() -> Void)?
+    var onUserStopped: (() -> Void)?
 
     private let settings: AppSettings
     private var recorder: ScreenRecorder?
+    private var currentRequest: RecordingRequest?
+    private var completedSegments: [URL] = []
+    private var accumulatedTime: TimeInterval = 0
     private var camera: CameraBubble?
     private var frame: RecordingFrame?
+    private var controlBar: RecordingControlBar?
+    private var barTimer: Timer?
+    private var keystrokeOverlay: KeystrokeOverlay?
+    private var clickOverlay: LiveClickOverlay?
+    private var cursorRecorder: CursorRecorder?
     private var overlay: SelectionOverlayController?
+    private var hidDesktopIcons = false
+    private var triggeredDND = false
     private var cancelRequested = false
-    /// macOS ended the stream before `start` finished.
     private var interruptedDuringStart = false
 
-    /// Recordings wait here until the editor exports or discards them.
     static var recordingsFolder: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("QuickShot Recordings", isDirectory: true)
     }
@@ -47,23 +56,32 @@ final class RecordingController {
     var isIdle: Bool { state == .idle }
 
     var isRecording: Bool {
-        if case .recording = state { return true }
+        switch state {
+        case .recording, .paused: return true
+        default: return false
+        }
+    }
+
+    var isPaused: Bool {
+        if case .paused = state { return true }
         return false
     }
 
     var elapsed: TimeInterval {
-        if case .recording(let since) = state { return Date().timeIntervalSince(since) }
-        return 0
+        switch state {
+        case .recording(let since): return accumulatedTime + Date().timeIntervalSince(since)
+        case .paused(let acc): return acc
+        default: return 0
+        }
     }
 
-    /// Returns once recording has begun. Throws `ScreenshotError.cancelled` if the user
-    /// backs out before then. The state leaves `.idle` at once, before `delay`, so a second
-    /// press of the shortcut during the delay cancels instead of starting twice.
     func start(_ action: CaptureAction, after delay: TimeInterval = 0, preselectedRegion: (displayID: CGDirectDisplayID, rect: CGRect)? = nil) async throws {
         guard state == .idle else { return }
         state = .preparing
         cancelRequested = false
         interruptedDuringStart = false
+        completedSegments = []
+        accumulatedTime = 0
         do {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             try checkCancelled()
@@ -71,7 +89,9 @@ final class RecordingController {
         } catch {
             cleanUp()
             if let recorder { await recorder.cancel() }
+            removeCompletedSegments()
             recorder = nil
+            currentRequest = nil
             state = .idle
             throw error
         }
@@ -103,16 +123,29 @@ final class RecordingController {
         }
         try checkCancelled()
 
+        if settings.hideDesktopIconsOnRecord {
+            await DesktopIconHider.shared.beginTemporaryHide()
+            hidDesktopIcons = true
+        }
+
         let screenFrame = NSScreen.screens.first { $0.displayID == display.displayID }?.frame
             ?? CGRect(origin: .zero, size: display.frame.size)
-        let region = sourceRect.map { RecordingGeometry.appKitRect(for: $0, screenFrame: screenFrame) } ?? screenFrame
+        let region: CGRect
+        if let targetWindow {
+            let local = CaptureGeometry.overlayRect(for: targetWindow.frame, displayFrame: display.frame)
+            region = RecordingGeometry.appKitRect(for: local, screenFrame: screenFrame)
+        } else {
+            region = sourceRect.map { RecordingGeometry.appKitRect(for: $0, screenFrame: screenFrame) } ?? screenFrame
+        }
+
         if sourceRect != nil {
             let outline = RecordingFrame(region: region)
             outline.show()
             frame = outline
         }
         if settings.recordCamera {
-            let bubble = try CameraBubble(deviceID: settings.cameraID, frame: RecordingGeometry.cameraBubbleFrame(in: region))
+            let bubbleFrame = RecordingGeometry.cameraBubbleFrame(in: region, shape: settings.cameraShape)
+            let bubble = try CameraBubble(deviceID: settings.cameraID, frame: bubbleFrame, region: region, shape: settings.cameraShape)
             bubble.show()
             camera = bubble
         }
@@ -122,38 +155,126 @@ final class RecordingController {
             guard await RecordingCountdown.run(over: region) else { throw ScreenshotError.cancelled }
         }
         try checkCancelled()
-        // Let the countdown leave the screen before the first frame.
         try? await Task.sleep(nanoseconds: 120_000_000)
         try checkCancelled()
 
-        try FileManager.default.createDirectory(at: Self.recordingsFolder, withIntermediateDirectories: true)
-        let url = AppSettings.uniqueFileURL(in: Self.recordingsFolder, base: AppSettings.recordingBaseName(), fileExtension: "mov")
-        let recorder = ScreenRecorder(outputURL: url)
-        recorder.onInterrupted = { [weak self] in self?.recorderInterrupted() }
-        self.recorder = recorder
-        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
-        try await recorder.start(RecordingRequest(
+        // Studio cursorless mode: hide native OS cursor & system click ring so Studio Mode renders
+        // ONE smooth, customizable cursor & click ripple with zero double-cursor artifact!
+        let useStudioCursorless = settings.recordShowCursor && settings.studioCursorCapture
+        if settings.recordKeystrokes {
+            let hud = KeystrokeOverlay(region: region, settings: settings)
+            hud.start()
+            keystrokeOverlay = hud
+        }
+        if settings.recordShowsClicks && !useStudioCursorless {
+            let clicks = LiveClickOverlay(region: region, settings: settings)
+            clicks.start()
+            clickOverlay = clicks
+        }
+
+        let bar = RecordingControlBar(
+            near: region,
+            hasCamera: settings.recordCamera,
+            onPauseToggle: { [weak self] in Task { @MainActor in await self?.togglePause() } },
+            onStop: { [weak self] in self?.onUserStopped?() },
+            onCancel: { [weak self] in Task { @MainActor in await self?.discardActiveRecording() } },
+            onFullscreenCamera: { [weak self] in self?.camera?.toggleFullscreen() }
+        )
+        bar.show()
+        controlBar = bar
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.controlBar?.update(elapsed: self.elapsed, paused: self.isPaused)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        barTimer = timer
+
+        let refreshedContent = (try? await CaptureEngine.shareableContent()) ?? content
+        let excluded = WindowRegistry.shared.excludedWindows(in: refreshedContent, includePinned: settings.includePinnedInCaptures)
+        let request = RecordingRequest(
             display: display,
             window: targetWindow,
             sourceRect: sourceRect,
             systemAudio: settings.recordSystemAudio,
             microphone: settings.recordMicrophone,
             microphoneID: settings.microphoneID,
-            showsCursor: settings.recordShowCursor,
-            showsClicks: settings.recordShowsClicks,
+            showsCursor: settings.recordShowCursor && !useStudioCursorless,
+            showsClicks: false, // Handled cleanly by LiveClickOverlay or Studio Mode renderer.
             frameRate: settings.recordingFrameRate,
             resolution: settings.recordingResolution,
             excludedWindows: excluded
-        ))
+        )
+        currentRequest = request
+
+        #if !APPSTORE
+        if settings.enableDNDOnRecord, !settings.dndShortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            runDNDShortcut(named: settings.dndShortcutName)
+            triggeredDND = true
+        }
+        #endif
+
+        let tracker = CursorRecorder(cursorHiddenInVideo: useStudioCursorless) { region }
+        cursorRecorder = tracker
+
+        try await startNextSegment(request: request)
         try checkCancelled()
         if interruptedDuringStart {
             throw RecordingError.failed("macOS stopped the recording as it started. Try again.")
         }
+        tracker.start()
         state = .recording(since: Date())
     }
 
-    /// An interruption while starting is held until `start` settles, which then fails,
-    /// so the menu bar never shows a recording that has already stopped.
+    private func startNextSegment(request: RecordingRequest) async throws {
+        try FileManager.default.createDirectory(at: Self.recordingsFolder, withIntermediateDirectories: true)
+        let url = AppSettings.uniqueFileURL(in: Self.recordingsFolder, base: AppSettings.recordingBaseName() + "_seg", fileExtension: "mov")
+        let rec = ScreenRecorder(outputURL: url)
+        rec.onInterrupted = { [weak self] in self?.recorderInterrupted() }
+        self.recorder = rec
+        try await rec.start(request)
+    }
+
+    func togglePause() async {
+        switch state {
+        case .recording(let since):
+            accumulatedTime += Date().timeIntervalSince(since)
+            cursorRecorder?.pause()
+            state = .paused(accumulated: accumulatedTime)
+            if let rec = recorder {
+                recorder = nil
+                if let segURL = try? await rec.stop() {
+                    completedSegments.append(segURL)
+                }
+            }
+            controlBar?.update(elapsed: accumulatedTime, paused: true)
+        case .paused:
+            guard let request = currentRequest else { return }
+            do {
+                try await startNextSegment(request: request)
+                cursorRecorder?.resume()
+                state = .recording(since: Date())
+                controlBar?.update(elapsed: accumulatedTime, paused: false)
+            } catch {
+                // Keep paused if resume failed.
+            }
+        default:
+            break
+        }
+    }
+
+    func discardActiveRecording() async {
+        guard isRecording else { return }
+        state = .finishing
+        if let rec = recorder { await rec.cancel() }
+        recorder = nil
+        removeCompletedSegments()
+        cleanUp()
+        currentRequest = nil
+        state = .idle
+    }
+
     private func recorderInterrupted() {
         if isRecording {
             onInterrupted?()
@@ -162,11 +283,10 @@ final class RecordingController {
         }
     }
 
-    /// Freezes the screen so the user can drag an area or pick a window, as for a screenshot.
     private func chooseRegion(in content: SCShareableContent) async throws -> (SCDisplay, CGRect) {
         guard !content.displays.isEmpty else { throw ScreenshotError.noDisplay }
-        let displays = try await CaptureEngine.captureAll(content.displays)
-        // A cancel while the screen was being frozen must not open the overlay.
+        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
+        let displays = try await CaptureEngine.captureAll(content.displays, excludingWindows: excluded)
         try checkCancelled()
         let controller = SelectionOverlayController(
             displays: displays,
@@ -208,31 +328,55 @@ final class RecordingController {
         return (candidate.window, display)
     }
 
-    /// Ends the recording and returns the movie file.
     func stop() async throws -> URL {
-        guard isRecording, let recorder else { throw ScreenshotError.cancelled }
+        guard isRecording else { throw ScreenshotError.cancelled }
         state = .finishing
+        let telemetry = cursorRecorder?.finish()
         defer {
             cleanUp()
             self.recorder = nil
+            self.currentRequest = nil
             state = .idle
         }
-        return try await recorder.stop()
+
+        if let rec = recorder {
+            let finalSeg = try await rec.stop()
+            completedSegments.append(finalSeg)
+        }
+        guard !completedSegments.isEmpty else {
+            throw RecordingError.failed("The recording ended before anything was captured.")
+        }
+
+        let finalURL: URL
+        if completedSegments.count == 1 {
+            finalURL = completedSegments[0]
+            completedSegments = []
+        } else {
+            let merged = AppSettings.uniqueFileURL(in: Self.recordingsFolder, base: AppSettings.recordingBaseName(), fileExtension: "mov")
+            try await VideoExporter.concatenateSegments(completedSegments, to: merged)
+            removeCompletedSegments()
+            finalURL = merged
+        }
+        telemetry?.save(alongside: finalURL)
+        return finalURL
     }
 
-    /// Backs out of a recording that has not started yet.
     func cancel() {
         cancelRequested = true
         overlay?.cancel()
         RecordingCountdown.cancel()
     }
 
-    /// Gives up a recording at Quit, at any stage, after the user has agreed to lose it.
-    /// The process is ending, so this does not wait for ScreenCaptureKit.
     func abandon() {
         cancel()
         cleanUp()
         if let recorder { try? FileManager.default.removeItem(at: recorder.outputURL) }
+        removeCompletedSegments()
+    }
+
+    private func removeCompletedSegments() {
+        for seg in completedSegments { try? FileManager.default.removeItem(at: seg) }
+        completedSegments = []
     }
 
     private func checkCancelled() throws {
@@ -240,13 +384,43 @@ final class RecordingController {
     }
 
     private func cleanUp() {
+        barTimer?.invalidate()
+        barTimer = nil
+        controlBar?.close()
+        controlBar = nil
+        keystrokeOverlay?.stop()
+        keystrokeOverlay = nil
+        clickOverlay?.stop()
+        clickOverlay = nil
+        cursorRecorder?.pause()
+        cursorRecorder = nil
         camera?.close()
         camera = nil
         frame?.close()
         frame = nil
+        if hidDesktopIcons {
+            DesktopIconHider.shared.endTemporaryHide()
+            hidDesktopIcons = false
+        }
+        #if !APPSTORE
+        if triggeredDND, !settings.dndShortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            runDNDShortcut(named: settings.dndShortcutName)
+            triggeredDND = false
+        }
+        #endif
     }
 
-    /// Removes recordings and exports left over from earlier sessions.
+    #if !APPSTORE
+    private func runDNDShortcut(named name: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+        proc.arguments = ["run", name]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try? proc.run()
+    }
+    #endif
+
     static func removeLeftovers(olderThan age: TimeInterval = 24 * 60 * 60) {
         let manager = FileManager.default
         let cutoff = Date().addingTimeInterval(-age)

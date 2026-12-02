@@ -88,6 +88,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         recordingController.onStateChange = { [weak self] in self?.recordingStateChanged() }
         recordingController.onInterrupted = { [weak self] in self?.stopRecording() }
+        recordingController.onUserStopped = { [weak self] in self?.stopRecording() }
         RecordingController.removeLeftovers()
         configureQuickAccessCallbacks()
 
@@ -849,7 +850,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// A recording shortcut starts a recording, and pressing it again stops it.
     private func toggleRecording(_ action: CaptureAction, afterMenu: Bool) {
         switch recordingController.state {
-        case .recording:
+        case .recording, .paused:
             stopRecording()
         case .preparing, .countingDown:
             recordingController.cancel()
@@ -917,7 +918,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             setStatusIcon(symbolName: "camera.viewfinder", description: "QuickShot")
             button.toolTip = nil
             refreshMenuState()
-        case .preparing, .countingDown, .recording, .finishing:
+        case .preparing, .countingDown, .recording, .paused, .finishing:
             iconReset?.cancel()
             statusItem.menu = nil
             button.target = self
@@ -940,14 +941,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func updateRecordingTitle() {
-        statusItem.button?.title = recordingController.isRecording
-            ? " " + RecordingGeometry.timecode(recordingController.elapsed)
-            : ""
+        if recordingController.isPaused {
+            statusItem.button?.title = " ⏸ " + RecordingGeometry.timecode(recordingController.elapsed)
+        } else if recordingController.isRecording {
+            statusItem.button?.title = " " + RecordingGeometry.timecode(recordingController.elapsed)
+        } else {
+            statusItem.button?.title = ""
+        }
     }
 
     @objc private func statusItemClickedWhileRecording() {
         switch recordingController.state {
-        case .recording: stopRecording()
+        case .recording, .paused: stopRecording()
         case .preparing, .countingDown: recordingController.cancel()
         case .idle, .finishing: break
         }

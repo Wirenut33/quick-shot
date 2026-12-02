@@ -200,6 +200,12 @@ final class CaptureHistoryStore: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: sourceURL, to: dest)
+            // Preserve Studio Mode cursor telemetry sidecar if present alongside the recording.
+            let srcSidecar = sourceURL.deletingPathExtension().appendingPathExtension("quickshot-telemetry.json")
+            if FileManager.default.fileExists(atPath: srcSidecar.path) {
+                let dstSidecar = dest.deletingPathExtension().appendingPathExtension("quickshot-telemetry.json")
+                try? FileManager.default.copyItem(at: srcSidecar, to: dstSidecar)
+            }
             let bytes = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             let item = HistoryItem(
                 id: id,
@@ -258,7 +264,9 @@ final class CaptureHistoryStore: ObservableObject {
     }
 
     func delete(_ item: HistoryItem) {
-        try? FileManager.default.removeItem(at: fileURL(for: item))
+        let url = fileURL(for: item)
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("quickshot-telemetry.json"))
         items.removeAll { $0.id == item.id }
         recentlyClosedIDs.removeAll { $0 == item.id }
         saveManifest()

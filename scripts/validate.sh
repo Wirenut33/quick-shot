@@ -9,7 +9,7 @@ xcrun swiftc -module-cache-path .build/SwiftModuleCache QuickShot/ColorPalette.s
 .build/annotation-tests
 xcrun swiftc -module-cache-path .build/SwiftModuleCache QuickShot/CaptureGeometry.swift QuickShot/Shortcut.swift QuickShot/HotKeyCenter.swift QuickShot/ColorPalette.swift QuickShot/BackgroundModel.swift QuickShot/WindowCaptureBackdrop.swift QuickShot/ScrollingCaptureStitcher.swift QuickShot/URLSchemeHandler.swift QuickShot/CaptureHistory.swift QuickShot/AppSettings.swift QuickShot/RecordingModel.swift QuickShot/AnnotationDocument.swift QuickShot/TextRecognizer.swift Tests/CaptureTests.swift -o .build/capture-tests
 .build/capture-tests
-xcrun swiftc -module-cache-path .build/SwiftModuleCache QuickShot/ColorPalette.swift QuickShot/BackgroundModel.swift QuickShot/RecordingModel.swift QuickShot/VideoExporter.swift QuickShot/Shortcut.swift Tests/RecordingTests.swift -o .build/recording-tests
+xcrun swiftc -module-cache-path .build/SwiftModuleCache QuickShot/ColorPalette.swift QuickShot/BackgroundModel.swift QuickShot/RecordingModel.swift QuickShot/CursorTracker.swift QuickShot/StudioVideoModel.swift QuickShot/VideoExporter.swift QuickShot/StudioVideoRenderer.swift QuickShot/Shortcut.swift Tests/RecordingTests.swift -o .build/recording-tests
 .build/recording-tests
 xcodebuild -project QuickShot.xcodeproj -scheme QuickShot -configuration Release \
   -derivedDataPath .build/CI -clonedSourcePackagesDirPath .build/SourcePackages \
