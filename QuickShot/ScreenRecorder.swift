@@ -9,13 +9,45 @@ import ScreenCaptureKit
 /// What to record and with which sound.
 struct RecordingRequest {
     let display: SCDisplay
+    /// Optional single window to record via desktopIndependentWindow filter.
+    let window: SCWindow?
     /// Display points measured from the display's top-left corner. Nil records the whole display.
     let sourceRect: CGRect?
     let systemAudio: Bool
     let microphone: Bool
     /// Nil uses the system's default microphone.
     let microphoneID: String?
+    let showsCursor: Bool
     let showsClicks: Bool
+    let frameRate: Int
+    let resolution: RecordingResolution
+    let excludedWindows: [SCWindow]
+
+    init(
+        display: SCDisplay,
+        window: SCWindow? = nil,
+        sourceRect: CGRect?,
+        systemAudio: Bool,
+        microphone: Bool,
+        microphoneID: String?,
+        showsCursor: Bool = true,
+        showsClicks: Bool,
+        frameRate: Int = 30,
+        resolution: RecordingResolution = .native,
+        excludedWindows: [SCWindow] = []
+    ) {
+        self.display = display
+        self.window = window
+        self.sourceRect = sourceRect
+        self.systemAudio = systemAudio
+        self.microphone = microphone
+        self.microphoneID = microphoneID
+        self.showsCursor = showsCursor
+        self.showsClicks = showsClicks
+        self.frameRate = frameRate
+        self.resolution = resolution
+        self.excludedWindows = excludedWindows
+    }
 }
 
 enum RecordingError: LocalizedError {
@@ -60,17 +92,29 @@ final class ScreenRecorder {
     }
 
     func start(_ request: RecordingRequest) async throws {
-        let filter = SCContentFilter(display: request.display, excludingWindows: [])
+        let filter: SCContentFilter
+        let areaSize: CGSize
+        if let window = request.window {
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            let rect = filter.contentRect.isEmpty ? window.frame : filter.contentRect
+            areaSize = rect.size
+        } else {
+            filter = SCContentFilter(display: request.display, excludingWindows: request.excludedWindows)
+            areaSize = request.sourceRect?.size ?? request.display.frame.size
+        }
         let configuration = SCStreamConfiguration()
-        let area = request.sourceRect ?? CGRect(origin: .zero, size: request.display.frame.size)
-        if let sourceRect = request.sourceRect { configuration.sourceRect = sourceRect }
-        let pixels = RecordingGeometry.pixelSize(points: area.size, scale: CGFloat(filter.pointPixelScale))
+        if request.window == nil, let sourceRect = request.sourceRect { configuration.sourceRect = sourceRect }
+        let pixels = RecordingGeometry.pixelSize(
+            points: areaSize,
+            scale: CGFloat(filter.pointPixelScale),
+            maxHeight: request.resolution.maxHeight
+        )
         configuration.width = pixels.width
         configuration.height = pixels.height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, request.frameRate)))
         configuration.queueDepth = 8
-        configuration.showsCursor = true
-        configuration.showMouseClicks = request.showsClicks
+        configuration.showsCursor = request.showsCursor
+        configuration.showMouseClicks = request.showsClicks && request.showsCursor
         configuration.capturesAudio = request.systemAudio
         configuration.excludesCurrentProcessAudio = true
         configuration.sampleRate = 48_000

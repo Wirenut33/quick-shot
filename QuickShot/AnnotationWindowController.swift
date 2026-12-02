@@ -14,6 +14,9 @@ final class AnnotationWindowController: NSWindowController, NSWindowDelegate {
     private var discardConfirmationExpires: Date?
     private var discardConfirmed = false
     var onClose: (() -> Void)?
+    /// Called whenever the user copies or saves a flattened image so Capture History can replace
+    /// the stored entry (ensuring redacted screenshots do not leave unredacted originals behind).
+    var onExportedImage: ((NSImage, Bool) -> Void)?
 
     init(image: NSImage, settings: AppSettings, collection: SnapshotCollection) {
         let document = AnnotationDocument(image: image)
@@ -118,14 +121,22 @@ final class AnnotationWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    private func notifyExported() {
+        guard let rendered = editorDocument.renderedImage() else { return }
+        let hasRedaction = editorDocument.annotations.contains { $0.kind == .redact }
+        onExportedImage?(rendered, hasRedaction)
+    }
+
     private func copyImage() {
         if editorDocument.copyToClipboard() {
+            notifyExported()
             HUD.show("Copied to clipboard")
         }
     }
 
     private func copyAndClose() {
         if editorDocument.copyToClipboard() {
+            notifyExported()
             HUD.show("Copied to clipboard")
             window?.performClose(nil)
         }
@@ -154,6 +165,7 @@ final class AnnotationWindowController: NSWindowController, NSWindowDelegate {
                 )
             }
             if quickSaved == true {
+                notifyExported()
                 HUD.show(settings.copyPathMode ? "Saved, path copied" : "Saved to \(settings.saveFolderName ?? "folder")",
                          symbol: "square.and.arrow.down.fill")
                 return
@@ -170,6 +182,7 @@ final class AnnotationWindowController: NSWindowController, NSWindowDelegate {
         panel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
             if self.editorDocument.save(to: url, copyPath: self.settings.copyPathMode) {
+                self.notifyExported()
                 HUD.show(self.settings.copyPathMode ? "Saved, path copied" : "Saved \(url.lastPathComponent)",
                          symbol: "square.and.arrow.down.fill")
             }

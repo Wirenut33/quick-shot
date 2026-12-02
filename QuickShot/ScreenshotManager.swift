@@ -45,16 +45,17 @@ final class ScreenshotManager {
         CGPreflightScreenCaptureAccess()
     }
 
-    func capture(_ action: CaptureAction) async throws -> CaptureOutput {
+    func capture(_ action: CaptureAction, settings: AppSettings = .shared) async throws -> CaptureOutput {
         let content = try await CaptureEngine.shareableContent()
+        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
 
         if action == .fullScreen {
             guard let display = CaptureEngine.display(underPointerIn: content) else { throw ScreenshotError.noDisplay }
-            return .image(Self.image(from: try await CaptureEngine.capture(display).image))
+            return .image(Self.image(from: try await CaptureEngine.capture(display, excludingWindows: excluded, showsCursor: settings.captureCursor).image))
         }
 
         guard !content.displays.isEmpty else { throw ScreenshotError.noDisplay }
-        let displays = try await CaptureEngine.captureAll(content.displays)
+        let displays = try await CaptureEngine.captureAll(content.displays, excludingWindows: excluded, showsCursor: settings.captureCursor)
         let controller = SelectionOverlayController(
             displays: displays,
             windows: action == .text ? [] : CaptureEngine.windowCandidates(in: content),
@@ -69,12 +70,12 @@ final class ScreenshotManager {
             throw ScreenshotError.cancelled
         case .area(let image):
             if action == .text {
-                return .text(try await TextRecognizer.recognizeInBackground(image))
+                return .text(try await TextRecognizer.recognizeInBackground(image, options: settings.ocrOptions))
             }
             return .image(Self.image(from: image))
         case .window(let candidate, let fallback):
             do {
-                return .image(Self.image(from: try await CaptureEngine.capture(candidate.window)))
+                return .image(Self.image(from: try await CaptureEngine.capture(candidate.window, includeShadow: settings.windowCaptureShadow)))
             } catch {
                 // The window may have closed since the screen was frozen.
                 guard let fallback else { throw error }

@@ -23,6 +23,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let screenshotManager = ScreenshotManager()
     private let collection = SnapshotCollection()
     private let history = CaptureHistoryStore()
+    private lazy var quickAccess = QuickAccessOverlayManager(settings: settings, historyStore: history)
+    private let pinnedManager = PinnedScreenshotManager()
     private let urlThrottler = URLSchemeThrottler()
     private let loginItemManager = LoginItemManager.shared
     private var collectionWindow: SnapshotCollectionWindowController?
@@ -53,6 +55,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var collectionToggle: NSMenuItem!
     private var collectionItem: NSMenuItem!
     private var copyCollectionItem: NSMenuItem!
+    private var historyItem: NSMenuItem!
+    private var restoreOverlayItem: NSMenuItem!
+    private var hideOverlaysItem: NSMenuItem!
+    private var unlockPinnedItem: NSMenuItem!
+    private var quickAccessToggle: NSMenuItem!
     private var annotationToggle: NSMenuItem!
     private var microphoneToggle: NSMenuItem!
     private var systemAudioToggle: NSMenuItem!
@@ -81,6 +88,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         recordingController.onStateChange = { [weak self] in self?.recordingStateChanged() }
         recordingController.onInterrupted = { [weak self] in self?.stopRecording() }
         RecordingController.removeLeftovers()
+        configureQuickAccessCallbacks()
 
         // Published values change after these fire, so read them on the next turn.
         settings.objectWillChange
@@ -140,6 +148,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        historyItem = menuItem(title: "Capture History…", action: #selector(showHistory))
+        captureItems[.openHistory] = historyItem
+        menu.addItem(historyItem)
+        restoreOverlayItem = menuItem(title: "Restore Recently Closed Overlay", action: #selector(restoreRecentlyClosedOverlay))
+        captureItems[.restoreOverlay] = restoreOverlayItem
+        menu.addItem(restoreOverlayItem)
+        hideOverlaysItem = menuItem(title: "Hide Overlays", action: #selector(toggleHideOverlays))
+        captureItems[.toggleHideOverlays] = hideOverlaysItem
+        menu.addItem(hideOverlaysItem)
+        let clipboardAnnotate = menuItem(title: "Annotate from Clipboard", action: #selector(annotateFromClipboard))
+        captureItems[.openFromClipboard] = clipboardAnnotate
+        menu.addItem(clipboardAnnotate)
+        let clipboardPin = menuItem(title: "Pin from Clipboard", action: #selector(pinFromClipboard))
+        captureItems[.pinFromClipboard] = clipboardPin
+        menu.addItem(clipboardPin)
+        menu.addItem(menuItem(title: "Pin Image File…", action: #selector(pinFilePicker)))
+        unlockPinnedItem = menuItem(title: "Unlock All Pinned Screenshots", action: #selector(unlockAllPinned))
+        menu.addItem(unlockPinnedItem)
+
+        menu.addItem(.separator())
         collectionToggle = menuItem(title: "Collect Snapshots", action: #selector(toggleCollection))
         menu.addItem(collectionToggle)
         collectionItem = menuItem(title: "Snapshot Collection…", action: #selector(showCollection))
@@ -148,6 +176,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(copyCollectionItem)
 
         menu.addItem(.separator())
+        quickAccessToggle = menuItem(title: "Quick Access Overlay", action: #selector(toggleQuickAccess))
+        menu.addItem(quickAccessToggle)
         annotationToggle = menuItem(title: "Annotate Before Copying", action: #selector(toggleAnnotationMode))
         menu.addItem(annotationToggle)
 
@@ -231,10 +261,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         collectionToggle?.state = settings.collectMode ? .on : .off
         collectionItem?.title = "Snapshot Collection (\(collection.snapshots.count))…"
         copyCollectionItem?.isEnabled = !collection.snapshots.isEmpty
+        historyItem?.title = "Capture History (\(history.items.count))…"
+        restoreOverlayItem?.isEnabled = !history.items.isEmpty
+        hideOverlaysItem?.title = quickAccess.isTemporarilyHidden ? "Show Overlays" : "Hide Overlays"
+        hideOverlaysItem?.isEnabled = quickAccess.hasActiveOverlays
+        unlockPinnedItem?.isHidden = !pinnedManager.hasLockedScreenshots
         // A recording or a timed capture shows its own time in the title.
         if recordingController.isIdle, countdownTask == nil {
             statusItem.button?.title = settings.collectMode ? " \(collection.snapshots.count)" : ""
         }
+        quickAccessToggle?.state = settings.showQuickAccessOverlay ? .on : .off
         annotationToggle?.state = settings.annotateMode ? .on : .off
         microphoneToggle?.state = settings.recordMicrophone ? .on : .off
         systemAudioToggle?.state = settings.recordSystemAudio ? .on : .off
@@ -314,20 +350,237 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func restoreHistoryItem(_ item: HistoryItem) {
-        openHistoryItemInEditor(item)
+        let url = history.fileURL(for: item)
+        if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
+            quickAccess.present(.image(image, historyItem: item))
+        } else if item.kind == .recording || item.kind == .gif {
+            quickAccess.present(.video(url: url, duration: item.duration ?? 0, size: CGSize(width: item.width, height: item.height), historyItem: item))
+        }
     }
 
     private func openHistoryItemInEditor(_ item: HistoryItem) {
         let url = history.fileURL(for: item)
         if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
-            openEditor(for: image)
+            openEditor(for: image, historyItemID: item.id)
         } else if item.kind == .recording || item.kind == .gif {
             openVideoEditor(for: url)
         }
     }
 
     private func pinHistoryItem(_ item: HistoryItem) {
-        openHistoryItemInEditor(item)
+        let url = history.fileURL(for: item)
+        if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
+            pinImage(image)
+        }
+    }
+
+    private func configureQuickAccessCallbacks() {
+        quickAccess.configure(callbacks: QuickAccessCallbacks(
+            copy: { [weak self] card in
+                guard let self else { return }
+                switch card.content {
+                case .image(let image, _):
+                    if self.screenshotManager.copyToClipboard(image) {
+                        card.statusBadge = "Copied"
+                        self.confirm("Copied to clipboard")
+                    }
+                case .video(let url, _, _, _):
+                    let item = NSPasteboardItem()
+                    item.setString(url.absoluteString, forType: .fileURL)
+                    NSPasteboard.general.clearContents()
+                    if NSPasteboard.general.writeObjects([item]) {
+                        card.statusBadge = "Copied"
+                        self.confirm("Copied recording")
+                    }
+                }
+            },
+            save: { [weak self] card in
+                guard let self else { return }
+                switch card.content {
+                case .image(let image, _):
+                    self.saveImage(image)
+                    card.statusBadge = "Saved"
+                case .video(let url, _, _, _):
+                    self.saveMediaFile(url)
+                    card.statusBadge = "Saved"
+                }
+            },
+            annotateOrEdit: { [weak self] card in
+                guard let self else { return }
+                self.quickAccess.dismiss(card)
+                switch card.content {
+                case .image(let image, let historyItem):
+                    self.openEditor(for: image, historyItemID: historyItem?.id)
+                case .video(let url, _, _, _):
+                    self.openVideoEditor(for: url)
+                }
+            },
+            pin: { [weak self] card in
+                guard let self, case .image(let image, _) = card.content else { return }
+                self.quickAccess.dismiss(card)
+                self.pinImage(image)
+            },
+            ocr: { [weak self] card in
+                guard let self, case .image(let image, _) = card.content else { return }
+                self.recognizeText(in: image)
+            },
+            share: { [weak self] card, anchorView in
+                guard let self, let url = card.ensureExportFileURL(settings: self.settings) else { return }
+                let picker = NSSharingServicePicker(items: [url])
+                picker.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
+            },
+            close: { [weak self] card in
+                self?.quickAccess.dismiss(card)
+            }
+        ))
+    }
+
+    func pinImage(_ image: NSImage) {
+        pinnedManager.pin(image, actions: PinnedScreenshotActions(
+            copy: { [weak self] img in
+                if self?.screenshotManager.copyToClipboard(img) == true { self?.confirm("Copied pinned screenshot") }
+            },
+            save: { [weak self] img in self?.saveImage(img) },
+            annotate: { [weak self] img in self?.openEditor(for: img) },
+            ocr: { [weak self] img in self?.recognizeText(in: img) },
+            share: { [weak self] img, anchor in self?.shareImage(img, from: anchor) },
+            close: { controller in controller.close() }
+        ))
+        refreshMenuState()
+    }
+
+    private func recognizeText(in image: NSImage) {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let options = settings.ocrOptions
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let text = try? await TextRecognizer.recognizeInBackground(cg, options: options), !text.isEmpty {
+                _ = self.screenshotManager.copyToClipboard(text)
+                self.confirm("Copied text: \(Self.preview(of: text))", symbol: "text.viewfinder")
+            } else {
+                HUD.show("No text found", symbol: "text.magnifyingglass")
+            }
+        }
+    }
+
+    private func saveImage(_ image: NSImage, askWhere: Bool = false) {
+        let format = settings.imageFormat
+        let base = AppSettings.screenshotBaseName(prefix: settings.fileNamePrefix)
+        guard let data = AppSettings.encodeImage(image, format: format, jpegQuality: settings.jpegQuality) else { return }
+        if !askWhere {
+            let savedURL: URL?? = settings.withSaveFolder { folder in
+                let dest = AppSettings.uniqueFileURL(in: folder, base: base, fileExtension: format.fileExtension)
+                try? data.write(to: dest, options: .withoutOverwriting)
+                return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
+            }
+            if let url = savedURL ?? nil {
+                finishQuickImageSave(url)
+                return
+            }
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [format.contentType]
+        panel.canCreateDirectories = true
+        panel.directoryURL = settings.saveFolderURL ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        panel.nameFieldStringValue = "\(base).\(format.fileExtension)"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url, (try? data.write(to: url, options: .atomic)) != nil {
+            finishQuickImageSave(url)
+        }
+    }
+
+    private func finishQuickImageSave(_ url: URL) {
+        if settings.copyPathMode {
+            _ = screenshotManager.copyToClipboard(url.path)
+            confirm("Saved, path copied", symbol: "square.and.arrow.down.fill")
+        } else {
+            confirm("Saved \(url.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+        }
+    }
+
+    private func saveMediaFile(_ source: URL) {
+        let ext = source.pathExtension.isEmpty ? "mp4" : source.pathExtension
+        let base = source.deletingPathExtension().lastPathComponent
+        let saved: URL?? = settings.withSaveFolder { folder in
+            let dest = AppSettings.uniqueFileURL(in: folder, base: base, fileExtension: ext)
+            try? FileManager.default.copyItem(at: source, to: dest)
+            return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
+        }
+        if let url = saved ?? nil {
+            confirm("Saved \(url.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = source.lastPathComponent
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.copyItem(at: source, to: dest)) != nil {
+                confirm("Saved \(dest.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+            }
+        }
+    }
+
+    private func shareImage(_ image: NSImage, from view: NSView) {
+        guard let data = AppSettings.encodeImage(image, format: settings.imageFormat, jpegQuality: settings.jpegQuality) else { return }
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent(AppSettings.screenshotBaseName(prefix: settings.fileNamePrefix))
+            .appendingPathExtension(settings.imageFormat.fileExtension)
+        guard (try? data.write(to: temp, options: .atomic)) != nil else { return }
+        let picker = NSSharingServicePicker(items: [temp])
+        picker.show(relativeTo: view.bounds, of: view, preferredEdge: .maxY)
+    }
+
+    @objc private func restoreRecentlyClosedOverlay() {
+        if let item = history.popRecentlyClosed() {
+            restoreHistoryItem(item)
+        } else {
+            HUD.show("No recent capture to restore", symbol: "clock.arrow.circlepath")
+        }
+    }
+
+    @objc private func toggleHideOverlays() {
+        quickAccess.toggleTemporarilyHidden()
+        refreshMenuState()
+    }
+
+    @objc private func annotateFromClipboard() {
+        if let image = NSImage(pasteboard: .general) {
+            openEditor(for: image)
+        } else {
+            HUD.show("No image on clipboard", symbol: "doc.on.clipboard")
+        }
+    }
+
+    @objc private func pinFromClipboard() {
+        if let image = NSImage(pasteboard: .general) {
+            pinImage(image)
+        } else {
+            HUD.show("No image on clipboard", symbol: "doc.on.clipboard")
+        }
+    }
+
+    @objc private func pinFilePicker() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .tiff, .heic]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url, let image = NSImage(contentsOf: url) {
+            pinImage(image)
+        }
+    }
+
+    @objc private func unlockAllPinned() {
+        pinnedManager.unlockAll()
+        refreshMenuState()
+        HUD.show("Pinned screenshots unlocked", symbol: "lock.open")
+    }
+
+    @objc private func toggleQuickAccess() {
+        settings.showQuickAccessOverlay.toggle()
+        refreshMenuState()
     }
 
     private func copyHistoryItem(_ item: HistoryItem) {
@@ -383,24 +636,39 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             openSettings(tab: tab)
         case .openHistory:
             showHistory()
-        case .openFromClipboard:
-            if let image = NSImage(pasteboard: .general) {
-                openEditor(for: image)
+        case .restoreRecentlyClosed:
+            restoreRecentlyClosedOverlay()
+        case .pin(let fileURL):
+            if let fileURL, let image = NSImage(contentsOf: fileURL) {
+                pinImage(image)
             } else {
-                HUD.show("No image on clipboard", symbol: "doc.on.clipboard")
+                pinFilePicker()
             }
+        case .addQuickAccessOverlay(let fileURL):
+            if URLSchemeParser.allowedImageExtensions.contains(fileURL.pathExtension.lowercased()),
+               let image = NSImage(contentsOf: fileURL) {
+                let item = history.recordScreenshot(image, title: fileURL.deletingPathExtension().lastPathComponent, retentionDays: settings.historyRetentionDays)
+                quickAccess.present(.image(image, historyItem: item))
+            } else if URLSchemeParser.allowedVideoExtensions.contains(fileURL.pathExtension.lowercased()),
+                      FileManager.default.fileExists(atPath: fileURL.path) {
+                quickAccess.present(.video(url: fileURL, duration: 0, size: .zero, historyItem: nil))
+            } else {
+                HUD.show("Could not open \(fileURL.lastPathComponent)", symbol: "exclamationmark.triangle.fill")
+            }
+        case .openFromClipboard:
+            annotateFromClipboard()
         case .openAnnotate(let fileURL):
             if let fileURL, let image = NSImage(contentsOf: fileURL) {
                 openEditor(for: image)
             } else {
                 openAnnotateFilePicker()
             }
-        case .captureFullscreen:
-            capture(.fullScreen, afterMenu: false)
-        case .captureArea:
-            capture(.selection, afterMenu: false)
-        case .captureWindow:
-            capture(.window, afterMenu: false)
+        case .captureFullscreen(_, _, let action):
+            capture(.fullScreen, afterMenu: false, overrideAction: action)
+        case .captureArea(_, _, let action):
+            capture(.selection, afterMenu: false, overrideAction: action)
+        case .captureWindow(let action):
+            capture(.window, afterMenu: false, overrideAction: action)
         case .captureText(let fileURL, _, _, let keepLineBreaks):
             if let fileURL {
                 let options = OCROptions(languageCode: settings.ocrLanguageCode, keepLineBreaks: keepLineBreaks ?? settings.ocrKeepLineBreaks)
@@ -447,8 +715,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         collectionWindow?.present()
     }
 
-    private func openEditor(for image: NSImage) {
+    private func openEditor(for image: NSImage, historyItemID: UUID? = nil) {
         let controller = AnnotationWindowController(image: image, settings: settings, collection: collection)
+        controller.onExportedImage = { [weak self] rendered, isRedacted in
+            guard let self else { return }
+            if let historyItemID {
+                self.history.replaceScreenshot(id: historyItemID, with: rendered, isRedacted: isRedacted)
+            } else if self.settings.historyRetentionDays > 0 {
+                self.history.recordScreenshot(rendered, isRedacted: isRedacted, retentionDays: self.settings.historyRetentionDays)
+            }
+        }
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.annotationWindows.removeAll { $0 === controller }
@@ -531,7 +807,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self else { return }
             do {
                 let url = try await self.recordingController.stop()
-                self.openVideoEditor(for: url)
+                let asset = AVURLAsset(url: url)
+                let duration = (try? await asset.load(.duration).seconds) ?? 0
+                let natural = (try? await asset.loadTracks(withMediaType: .video).first?.load(.naturalSize)) ?? .zero
+                let historyItem = self.history.recordMedia(
+                    from: url,
+                    kind: .recording,
+                    width: Int(natural.width),
+                    height: Int(natural.height),
+                    duration: duration,
+                    retentionDays: self.settings.historyRetentionDays
+                )
+                if self.settings.showQuickAccessOverlay {
+                    let overlayURL = historyItem.map { self.history.fileURL(for: $0) } ?? url
+                    self.quickAccess.present(.video(url: overlayURL, duration: duration, size: natural, historyItem: historyItem))
+                } else {
+                    self.openVideoEditor(for: url)
+                }
             } catch {
                 self.handleRecordingError(error)
             }
@@ -680,7 +972,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: Capture
 
-    private func capture(_ action: CaptureAction, afterMenu: Bool) {
+    private func capture(_ action: CaptureAction, afterMenu: Bool, overrideAction: URLPostCaptureAction? = nil) {
+        switch action {
+        case .openHistory:
+            showHistory(); return
+        case .restoreOverlay:
+            restoreRecentlyClosedOverlay(); return
+        case .toggleHideOverlays:
+            toggleHideOverlays(); return
+        case .openFromClipboard:
+            annotateFromClipboard(); return
+        case .pinFromClipboard:
+            pinFromClipboard(); return
+        default:
+            break
+        }
         if action.isRecording {
             toggleRecording(action, afterMenu: afterMenu)
             return
@@ -689,7 +995,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         Task { @MainActor [weak self] in
             // Let the menu finish closing so it is not part of the frozen frame.
             if afterMenu { try? await Task.sleep(nanoseconds: 250_000_000) }
-            await self?.runCapture(action)
+            await self?.runCapture(action, overrideAction: overrideAction)
         }
     }
 
@@ -704,16 +1010,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return true
     }
 
-    private func runCapture(_ action: CaptureAction) async {
+    private func runCapture(_ action: CaptureAction, overrideAction: URLPostCaptureAction? = nil) async {
         let result: Result<CaptureOutput, Error>
         do {
-            result = .success(try await screenshotManager.capture(action))
+            result = .success(try await screenshotManager.capture(action, settings: settings))
         } catch {
             result = .failure(error)
         }
         isCapturing = false
         refreshMenuState()
-        handle(result)
+        handle(result, overrideAction: overrideAction)
     }
 
     // MARK: Timed capture
@@ -767,22 +1073,37 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshMenuState()
     }
 
-    private func handle(_ result: Result<CaptureOutput, Error>) {
+    private func handle(_ result: Result<CaptureOutput, Error>, overrideAction: URLPostCaptureAction? = nil) {
         switch result {
         case .success(.image(let image)):
-            // An enabled annotation preference also applies while collecting.
-            if settings.annotateMode {
+            let route = settings.postCaptureRoute(override: overrideAction)
+            switch route {
+            case .annotate:
+                // Open directly in Annotate; history is stored on export so unredacted raw shots never linger.
                 openEditor(for: image)
-            } else if settings.collectMode {
+            case .collect:
                 if collection.add(image) {
                     confirm("Added to collection (\(collection.snapshots.count))", symbol: "photo.stack")
                 } else {
                     showAlert(title: "Save Failed", message: collection.message)
                 }
-            } else if screenshotManager.copyToClipboard(image) {
-                confirm("Copied to clipboard")
-            } else {
-                showAlert(title: "Copy Failed", message: "QuickShot captured the screen but could not copy the image.")
+            case .quickAccessOverlay(let alsoCopy):
+                let item = history.recordScreenshot(image, retentionDays: settings.historyRetentionDays)
+                if alsoCopy { _ = screenshotManager.copyToClipboard(image) }
+                quickAccess.present(.image(image, historyItem: item))
+            case .copy:
+                _ = history.recordScreenshot(image, retentionDays: settings.historyRetentionDays)
+                if screenshotManager.copyToClipboard(image) {
+                    confirm("Copied to clipboard")
+                } else {
+                    showAlert(title: "Copy Failed", message: "QuickShot captured the screen but could not copy the image.")
+                }
+            case .save:
+                _ = history.recordScreenshot(image, retentionDays: settings.historyRetentionDays)
+                saveImage(image)
+            case .pin:
+                _ = history.recordScreenshot(image, retentionDays: settings.historyRetentionDays)
+                pinImage(image)
             }
         case .success(.text(let text)):
             // An empty result must not look like a successful copy; the clipboard is untouched.

@@ -121,13 +121,18 @@ final class RecordingController {
         let recorder = ScreenRecorder(outputURL: url)
         recorder.onInterrupted = { [weak self] in self?.recorderInterrupted() }
         self.recorder = recorder
+        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
         try await recorder.start(RecordingRequest(
             display: display,
             sourceRect: sourceRect,
             systemAudio: settings.recordSystemAudio,
             microphone: settings.recordMicrophone,
             microphoneID: settings.microphoneID,
-            showsClicks: settings.recordShowsClicks
+            showsCursor: settings.recordShowCursor,
+            showsClicks: settings.recordShowsClicks,
+            frameRate: settings.recordingFrameRate,
+            resolution: settings.recordingResolution,
+            excludedWindows: excluded
         ))
         try checkCancelled()
         if interruptedDuringStart {

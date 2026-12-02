@@ -68,6 +68,7 @@ final class CameraBubble {
         panel.contentView = bubbleView
         bubbleView.onDoubleClick = { [weak self] in self?.cycleSize() }
         panel.setAccessibilityLabel("Camera preview. Drag to move, double-click to resize.")
+        WindowRegistry.shared.register(panel, policy: .includeInCapture)
     }
 
     func show() {
@@ -78,6 +79,7 @@ final class CameraBubble {
     }
 
     func close() {
+        WindowRegistry.shared.unregister(panel)
         panel.orderOut(nil)
         nonisolated(unsafe) let session = session
         sessionQueue.async { session.stopRunning() }
@@ -152,10 +154,14 @@ final class RecordingFrame {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = FrameView(thickness: Self.thickness)
+        WindowRegistry.shared.register(panel, policy: .excludeFromCapture)
     }
 
     func show() { panel.orderFrontRegardless() }
-    func close() { panel.orderOut(nil) }
+    func close() {
+        WindowRegistry.shared.unregister(panel)
+        panel.orderOut(nil)
+    }
 
     private final class FrameView: NSView {
         let thickness: CGFloat

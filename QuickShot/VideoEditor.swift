@@ -414,7 +414,10 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         model.player.pause()
         model.player.replaceCurrentItem(with: nil)
-        try? FileManager.default.removeItem(at: model.sourceURL)
+        let tempRoot = RecordingController.recordingsFolder.standardizedFileURL.path + "/"
+        if model.sourceURL.standardizedFileURL.path.hasPrefix(tempRoot) {
+            try? FileManager.default.removeItem(at: model.sourceURL)
+        }
         model.removeExports()
         onClose?()
         onClose = nil
