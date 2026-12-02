@@ -59,7 +59,7 @@ final class RecordingController {
     /// Returns once recording has begun. Throws `ScreenshotError.cancelled` if the user
     /// backs out before then. The state leaves `.idle` at once, before `delay`, so a second
     /// press of the shortcut during the delay cancels instead of starting twice.
-    func start(_ action: CaptureAction, after delay: TimeInterval = 0) async throws {
+    func start(_ action: CaptureAction, after delay: TimeInterval = 0, preselectedRegion: (displayID: CGDirectDisplayID, rect: CGRect)? = nil) async throws {
         guard state == .idle else { return }
         state = .preparing
         cancelRequested = false
@@ -67,7 +67,7 @@ final class RecordingController {
         do {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             try checkCancelled()
-            try await begin(action)
+            try await begin(action, preselectedRegion: preselectedRegion)
         } catch {
             cleanUp()
             if let recorder { await recorder.cancel() }
@@ -77,7 +77,7 @@ final class RecordingController {
         }
     }
 
-    private func begin(_ action: CaptureAction) async throws {
+    private func begin(_ action: CaptureAction, preselectedRegion: (displayID: CGDirectDisplayID, rect: CGRect)? = nil) async throws {
         if settings.recordMicrophone { try await ScreenRecorder.requestAccess(for: .audio) }
         if settings.recordCamera { try await ScreenRecorder.requestAccess(for: .video) }
         try checkCancelled()
@@ -85,7 +85,17 @@ final class RecordingController {
         let content = try await CaptureEngine.shareableContent()
         let display: SCDisplay
         var sourceRect: CGRect?
-        if action == .recordSelection {
+        var targetWindow: SCWindow?
+        if let preselectedRegion,
+           let matched = content.displays.first(where: { $0.displayID == preselectedRegion.displayID }),
+           let snapped = RecordingGeometry.sourceRect(preselectedRegion.rect, displaySize: matched.frame.size) {
+            display = matched
+            sourceRect = snapped
+        } else if action == .recordWindow {
+            let (win, matchedDisplay) = try await chooseWindow(in: content)
+            display = matchedDisplay
+            targetWindow = win
+        } else if action == .recordSelection {
             (display, sourceRect) = try await chooseRegion(in: content)
         } else {
             guard let underPointer = CaptureEngine.display(underPointerIn: content) else { throw ScreenshotError.noDisplay }
@@ -124,6 +134,7 @@ final class RecordingController {
         let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
         try await recorder.start(RecordingRequest(
             display: display,
+            window: targetWindow,
             sourceRect: sourceRect,
             systemAudio: settings.recordSystemAudio,
             microphone: settings.recordMicrophone,
@@ -174,6 +185,27 @@ final class RecordingController {
             throw RecordingError.failed("That area is too small to record. Drag over a larger area.")
         }
         return (display, snapped)
+    }
+
+    private func chooseWindow(in content: SCShareableContent) async throws -> (SCWindow, SCDisplay) {
+        guard !content.displays.isEmpty else { throw ScreenshotError.noDisplay }
+        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
+        let displays = try await CaptureEngine.captureAll(content.displays, excludingWindows: excluded)
+        try checkCancelled()
+        let controller = SelectionOverlayController(
+            displays: displays,
+            windows: CaptureEngine.windowCandidates(in: content),
+            mode: .window,
+            areaHint: "Click the window to record",
+            returnsRegion: false
+        )
+        overlay = controller
+        defer { overlay = nil }
+        guard case .window(let candidate, _) = await controller.run() else {
+            throw ScreenshotError.cancelled
+        }
+        let display = content.displays.first { $0.frame.intersects(candidate.frame) } ?? content.displays[0]
+        return (candidate.window, display)
     }
 
     /// Ends the recording and returns the movie file.

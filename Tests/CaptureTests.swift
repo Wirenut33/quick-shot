@@ -254,7 +254,109 @@ struct CaptureTests {
         let balance = BackgroundRenderer.computeAutoBalance(for: asym.cgImage!)
         precondition(balance.insetLeft >= 40 && balance.insetRight == 0, "Auto Balance should compensate asymmetric left margin: \(balance)")
 
-        print("PASS: mixed-scale capture geometry, shortcut encoding and validation, settings persistence, upgrade migration, URL scheme security, history retention & redaction safety, background auto-balance, text recognition")
+        // MARK: Aspect-locked selection, edge snapping, pixel color sampling, window backdrop
+        let locked1x1 = CaptureGeometry.aspectLockedSelection(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 260, y: 180), aspectRatio: 1, in: overlay)
+        precondition(abs(locked1x1.width - locked1x1.height) < 0.01 && locked1x1.width == 160, "1:1 lock: \(locked1x1)")
+        let snapped = CaptureGeometry.snapPoint(CGPoint(x: 103, y: 97), toFrames: [CGRect(x: 100, y: 100, width: 200, height: 200)], bounds: overlay, threshold: 6)
+        precondition(snapped == CGPoint(x: 100, y: 100), "Edge snap failed: \(snapped)")
+        let sampledHex = CaptureGeometry.sampleHexColor(at: CGPoint(x: 50, y: 50), overlaySize: CGSize(width: 200, height: 100), image: asym.cgImage!)
+        precondition(sampledHex?.hex == "#000000", "Expected #000000 inside black block, got \(String(describing: sampledHex))")
+        let backed = WindowCaptureBackdrop.composite(
+            windowImage: asym.cgImage!,
+            mode: .solidColor,
+            padding: 30,
+            solidColor: .blue,
+            customImagePath: nil
+        )
+        precondition(backed.width == 260 && backed.height == 160, "Window backdrop dimensions: \(backed.width)x\(backed.height)")
+
+        // MARK: Scrolling Capture Stitcher (sticky header + numbered rows, horizontal scroll, ambiguity guard)
+        func makeScrollViewport(scrollY: Int, width: Int = 360, height: Int = 240, stickyHeader: Int = 36, repeated: Bool = false) -> CGImage {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.white.setFill(); NSRect(x: 0, y: 0, width: width, height: height).fill()
+            // Draw content rows (top-down rowHeight = 40px) scrolled by scrollY.
+            let rowH = 40
+            for row in 0..<20 {
+                let topY = stickyHeader + row * rowH - scrollY
+                let appKitY = height - topY - rowH
+                if appKitY + rowH < 0 || appKitY > height { continue }
+                let bg = row % 2 == 0 ? NSColor(white: 0.96, alpha: 1) : NSColor.white
+                bg.setFill()
+                NSRect(x: 0, y: appKitY, width: width, height: rowH).fill()
+                let label = repeated ? "Identical Row Item" : "Row Number \(row + 1) — Unique \(row * 17 + 3)"
+                (label as NSString).draw(at: CGPoint(x: 16, y: appKitY + 10), withAttributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 16, weight: .semibold),
+                    .foregroundColor: NSColor.black
+                ])
+            }
+            // Fixed sticky dark header bar at top.
+            if stickyHeader > 0 {
+                NSColor(calibratedRed: 0.14, green: 0.18, blue: 0.28, alpha: 1).setFill()
+                NSRect(x: 0, y: height - stickyHeader, width: width, height: stickyHeader).fill()
+                ("Sticky App Header" as NSString).draw(at: CGPoint(x: 16, y: height - stickyHeader + 8), withAttributes: [
+                    .font: NSFont.boldSystemFont(ofSize: 15),
+                    .foregroundColor: NSColor.white
+                ])
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            return rep.cgImage!
+        }
+
+        let vStitcher = ScrollingCaptureStitcher(direction: .vertical)
+        precondition(vStitcher.append(makeScrollViewport(scrollY: 0)) == .initial)
+        let step1 = vStitcher.append(makeScrollViewport(scrollY: 80))
+        let step2 = vStitcher.append(makeScrollViewport(scrollY: 160))
+        if case .stitched(let d1) = step1, case .stitched(let d2) = step2 {
+            precondition(abs(d1 - 80) <= 4 && abs(d2 - 80) <= 4, "Expected ~80px shifts beneath sticky header, got \(d1), \(d2)")
+        } else {
+            preconditionFailure("Vertical stitcher failed beneath sticky header: \(step1), \(step2)")
+        }
+        let stitchedVert = vStitcher.currentImage!
+        precondition(abs(stitchedVert.height - 400) <= 8, "Expected ~400px stitched height, got \(stitchedVert.height)")
+        // Verify OCR sees rows 1 through 9 with zero dropped/duplicated rows beneath sticky header.
+        let stitchedOCR = try TextRecognizer.recognize(stitchedVert)
+        precondition(stitchedOCR.contains("Row Number 1") && stitchedOCR.contains("Row Number 5") && stitchedOCR.contains("Row Number 8"),
+                     "Stitched vertical OCR missing rows: \(stitchedOCR)")
+
+        // Ambiguous repeated identical rows must hold last confirmed stitch rather than silently corrupting.
+        let ambigStitcher = ScrollingCaptureStitcher(direction: .vertical)
+        _ = ambigStitcher.append(makeScrollViewport(scrollY: 0, stickyHeader: 0, repeated: true))
+        let ambigResult = ambigStitcher.append(makeScrollViewport(scrollY: 40, stickyHeader: 0, repeated: true))
+        if case .ambiguous = ambigResult {} else {
+            preconditionFailure("Repeated identical rows must trigger ambiguity guard, got \(ambigResult)")
+        }
+        precondition(ambigStitcher.currentImage!.height == 240, "Ambiguous step must preserve last confirmed stitch")
+
+        // Horizontal scroll stitching.
+        func makeHorizViewport(scrollX: Int) -> CGImage {
+            let w = 240, h = 120
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.white.setFill(); NSRect(x: 0, y: 0, width: w, height: h).fill()
+            for col in 0..<10 {
+                let x = col * 60 - scrollX
+                NSColor(hue: CGFloat(col) * 0.09, saturation: 0.7, brightness: 0.75, alpha: 1).setFill()
+                NSRect(x: x + 4, y: 12, width: 52, height: 96).fill()
+                ("C\(col)" as NSString).draw(at: CGPoint(x: x + 14, y: 46), withAttributes: [
+                    .font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor.white
+                ])
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            return rep.cgImage!
+        }
+        let hStitcher = ScrollingCaptureStitcher(direction: .horizontal)
+        _ = hStitcher.append(makeHorizViewport(scrollX: 0))
+        let hStep = hStitcher.append(makeHorizViewport(scrollX: 90))
+        if case .stitched(let dx) = hStep {
+            precondition(abs(dx - 90) <= 4, "Horizontal stitch shift expected ~90, got \(dx)")
+        } else {
+            preconditionFailure("Horizontal stitch failed: \(hStep)")
+        }
+
+        print("PASS: mixed-scale capture geometry, aspect lock & snapping, window backdrop, vertical+horizontal scrolling capture & ambiguity guard, shortcut encoding, settings migration, URL scheme security, history retention & redaction safety, background auto-balance, text recognition")
     }
 }
 

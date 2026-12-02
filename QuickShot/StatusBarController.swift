@@ -59,6 +59,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var restoreOverlayItem: NSMenuItem!
     private var hideOverlaysItem: NSMenuItem!
     private var unlockPinnedItem: NSMenuItem!
+    private var desktopIconsToggle: NSMenuItem!
     private var quickAccessToggle: NSMenuItem!
     private var annotationToggle: NSMenuItem!
     private var microphoneToggle: NSMenuItem!
@@ -124,20 +125,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
 
         let selectors: [CaptureAction: Selector] = [
+            .allInOne: #selector(startAllInOne),
             .fullScreen: #selector(captureFullScreen),
             .selection: #selector(captureSelection),
+            .previousArea: #selector(capturePreviousArea),
             .window: #selector(captureWindow),
+            .scrollingCapture: #selector(startScrollingCapture),
             .text: #selector(captureText),
             .recordScreen: #selector(recordScreen),
-            .recordSelection: #selector(recordSelection)
+            .recordSelection: #selector(recordSelection),
+            .recordWindow: #selector(recordWindow)
         ]
-        for action in CaptureAction.allCases {
+        for action in CaptureAction.primaryCaptureActions {
             guard let selector = selectors[action] else { continue }
-            if action == .recordScreen { menu.addItem(.separator()) }
             let item = menuItem(title: action.title, action: selector)
             captureItems[action] = item
             menu.addItem(item)
             if action == .text { menu.addItem(createTimedCaptureItem()) }
+        }
+        menu.addItem(.separator())
+        for action in CaptureAction.recordingActions {
+            guard let selector = selectors[action] else { continue }
+            let item = menuItem(title: action.title, action: selector)
+            captureItems[action] = item
+            menu.addItem(item)
         }
         microphoneToggle = menuItem(title: "Microphone", action: #selector(toggleMicrophone))
         systemAudioToggle = menuItem(title: "System Audio", action: #selector(toggleSystemAudio))
@@ -148,6 +159,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        desktopIconsToggle = menuItem(title: "Hide Desktop Icons", action: #selector(toggleDesktopIcons))
+        captureItems[.toggleDesktopIcons] = desktopIconsToggle
+        menu.addItem(desktopIconsToggle)
         historyItem = menuItem(title: "Capture History…", action: #selector(showHistory))
         captureItems[.openHistory] = historyItem
         menu.addItem(historyItem)
@@ -240,7 +254,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         updateItem?.isEnabled = AppUpdater.shared.canCheckForUpdates
         #endif
         for (action, item) in captureItems {
-            item.isEnabled = !isCapturing && recordingController.isIdle
+            if action == .previousArea {
+                item.isEnabled = !isCapturing && recordingController.isIdle && settings.lastCaptureRegion != nil
+            } else {
+                item.isEnabled = !isCapturing && recordingController.isIdle
+            }
             // Show the global shortcut once it is active; otherwise leave the item bare.
             if settings.shortcutsConfirmed, let shortcut = settings.shortcut(for: action),
                !settings.unavailableShortcuts.contains(action), let key = shortcut.menuKeyEquivalent {
@@ -251,6 +269,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 item.keyEquivalentModifierMask = []
             }
         }
+        desktopIconsToggle?.title = DesktopIconHider.shared.isManuallyHidden ? "Show Desktop Icons" : "Hide Desktop Icons"
+        desktopIconsToggle?.state = DesktopIconHider.shared.isManuallyHidden ? .on : .off
         timedCaptureItem?.isEnabled = !isCapturing && recordingController.isIdle
         for (action, item) in timedCaptureItems {
             item.title = TimedCapture.title(for: action, delay: settings.captureDelay)
@@ -663,13 +683,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             } else {
                 openAnnotateFilePicker()
             }
-        case .captureFullscreen(_, _, let action):
-            capture(.fullScreen, afterMenu: false, overrideAction: action)
-        case .captureArea(_, _, let action):
-            capture(.selection, afterMenu: false, overrideAction: action)
+        case .allInOne(let rect, let display):
+            runAllInOneFlow(initialURLRect: rect, displayIndex: display, afterMenu: false)
+        case .capturePreviousArea(let action):
+            capture(.previousArea, afterMenu: false, overrideAction: action)
+        case .captureFullscreen(let display, let cursor, let action):
+            runCustomCapture(action: .fullScreen, displayIndex: display, cursorOverride: cursor, overrideAction: action)
+        case .captureArea(let rect, let display, let action):
+            if let rect {
+                runDirectRectCapture(urlRect: rect, displayIndex: display, asText: false, overrideAction: action)
+            } else {
+                capture(.selection, afterMenu: false, overrideAction: action)
+            }
         case .captureWindow(let action):
             capture(.window, afterMenu: false, overrideAction: action)
-        case .captureText(let fileURL, _, _, let keepLineBreaks):
+        case .scrollingCapture(let rect, let display, let start, let autoscroll):
+            runScrollingFlow(urlRect: rect, displayIndex: display, autoStart: start, autoScroll: autoscroll, afterMenu: false)
+        case .captureText(let fileURL, let rect, let display, let keepLineBreaks):
             if let fileURL {
                 let options = OCROptions(languageCode: settings.ocrLanguageCode, keepLineBreaks: keepLineBreaks ?? settings.ocrKeepLineBreaks)
                 Task { @MainActor [weak self] in
@@ -681,17 +711,25 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                         HUD.show("No text found", symbol: "text.magnifyingglass")
                     }
                 }
+            } else if let rect {
+                runDirectRectCapture(urlRect: rect, displayIndex: display, asText: true, keepLineBreaksOverride: keepLineBreaks, overrideAction: nil)
             } else {
-                capture(.text, afterMenu: false)
+                runCustomCapture(action: .text, displayIndex: display, keepLineBreaksOverride: keepLineBreaks, overrideAction: nil)
             }
-        case .selfTimer(_, _, let seconds, _, _):
-            if let seconds { settings.captureDelay = TimedCapture.delays.contains(seconds) ? seconds : settings.captureDelay }
-            startTimedCapture(.selection)
-        case .recordScreen:
-            capture(.recordScreen, afterMenu: false)
-        default:
-            // Remaining actions wired in Pillars 1-3.
-            break
+        case .selfTimer(let rect, let display, let seconds, let cursor, let action):
+            startTimedCapture(rect == nil ? .selection : .previousArea, customDelay: seconds, urlRect: rect, displayIndex: display, cursorOverride: cursor, overrideAction: action)
+        case .recordScreen(let rect, let display):
+            if let rect {
+                startURLRegionRecording(urlRect: rect, displayIndex: display)
+            } else {
+                capture(.recordScreen, afterMenu: false)
+            }
+        case .toggleDesktopIcons:
+            toggleDesktopIcons()
+        case .hideDesktopIcons:
+            Task { @MainActor in await DesktopIconHider.shared.setManuallyHidden(true); self.refreshMenuState() }
+        case .showDesktopIcons:
+            Task { @MainActor in await DesktopIconHider.shared.setManuallyHidden(false); self.refreshMenuState() }
         }
     }
 
@@ -757,12 +795,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshMenuState()
     }
 
+    @objc private func startAllInOne() { runAllInOneFlow(initialURLRect: nil, displayIndex: nil, afterMenu: true) }
     @objc private func captureFullScreen() { capture(.fullScreen, afterMenu: true) }
     @objc private func captureSelection() { capture(.selection, afterMenu: true) }
+    @objc private func capturePreviousArea() { capture(.previousArea, afterMenu: true) }
     @objc private func captureWindow() { capture(.window, afterMenu: true) }
+    @objc private func startScrollingCapture() { runScrollingFlow(urlRect: nil, displayIndex: nil, autoStart: true, autoScroll: false, afterMenu: true) }
     @objc private func captureText() { capture(.text, afterMenu: true) }
     @objc private func recordScreen() { capture(.recordScreen, afterMenu: true) }
     @objc private func recordSelection() { capture(.recordSelection, afterMenu: true) }
+    @objc private func recordWindow() { capture(.recordWindow, afterMenu: true) }
+    @objc private func toggleDesktopIcons() {
+        Task { @MainActor [weak self] in
+            await DesktopIconHider.shared.toggleManual()
+            self?.refreshMenuState()
+            HUD.show(DesktopIconHider.shared.isManuallyHidden ? "Desktop icons hidden" : "Desktop icons shown",
+                     symbol: DesktopIconHider.shared.isManuallyHidden ? "eye.slash" : "eye")
+        }
+    }
 
     @objc private func timedCaptureSelection() { startTimedCapture(.selection) }
     @objc private func timedCaptureFullScreen() { startTimedCapture(.fullScreen) }
@@ -974,6 +1024,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func capture(_ action: CaptureAction, afterMenu: Bool, overrideAction: URLPostCaptureAction? = nil) {
         switch action {
+        case .allInOne:
+            runAllInOneFlow(initialURLRect: nil, displayIndex: nil, afterMenu: afterMenu); return
+        case .scrollingCapture:
+            runScrollingFlow(urlRect: nil, displayIndex: nil, autoStart: true, autoScroll: false, afterMenu: afterMenu); return
+        case .toggleDesktopIcons:
+            toggleDesktopIcons(); return
         case .openHistory:
             showHistory(); return
         case .restoreOverlay:
@@ -996,6 +1052,197 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             // Let the menu finish closing so it is not part of the frozen frame.
             if afterMenu { try? await Task.sleep(nanoseconds: 250_000_000) }
             await self?.runCapture(action, overrideAction: overrideAction)
+        }
+    }
+
+    private func runCustomCapture(
+        action: CaptureAction,
+        displayIndex: Int? = nil,
+        cursorOverride: Bool? = nil,
+        keepLineBreaksOverride: Bool? = nil,
+        overrideAction: URLPostCaptureAction? = nil
+    ) {
+        guard beginCapture() else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result: Result<CaptureOutput, Error>
+            do {
+                result = .success(try await self.screenshotManager.capture(
+                    action,
+                    settings: self.settings,
+                    displayIndex: displayIndex,
+                    cursorOverride: cursorOverride,
+                    keepLineBreaksOverride: keepLineBreaksOverride
+                ))
+            } catch {
+                result = .failure(error)
+            }
+            self.isCapturing = false
+            self.refreshMenuState()
+            self.handle(result, overrideAction: overrideAction)
+        }
+    }
+
+    private func runDirectRectCapture(
+        urlRect: URLCaptureRect,
+        displayIndex: Int?,
+        asText: Bool,
+        cursorOverride: Bool? = nil,
+        keepLineBreaksOverride: Bool? = nil,
+        overrideAction: URLPostCaptureAction?
+    ) {
+        guard beginCapture() else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result: Result<CaptureOutput, Error>
+            do {
+                result = .success(try await self.screenshotManager.captureDirect(
+                    urlRect: urlRect,
+                    displayIndex: displayIndex,
+                    asText: asText,
+                    cursorOverride: cursorOverride,
+                    keepLineBreaksOverride: keepLineBreaksOverride,
+                    settings: self.settings
+                ))
+            } catch {
+                result = .failure(error)
+            }
+            self.isCapturing = false
+            self.refreshMenuState()
+            self.handle(result, overrideAction: overrideAction)
+        }
+    }
+
+    private func runAllInOneFlow(initialURLRect: URLCaptureRect?, displayIndex: Int?, afterMenu: Bool) {
+        guard beginCapture() else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if afterMenu { try? await Task.sleep(nanoseconds: 250_000_000) }
+            do {
+                let outcome = try await self.screenshotManager.runAllInOne(
+                    initialURLRect: initialURLRect,
+                    displayIndex: displayIndex,
+                    settings: self.settings
+                )
+                self.isCapturing = false
+                self.refreshMenuState()
+                switch outcome {
+                case .cancelled:
+                    break
+                case .captureArea(let rect, let displayID, let frozenImage):
+                    if self.settings.freezeScreen {
+                        self.handle(.success(.image(ScreenshotManager.image(from: frozenImage))))
+                    } else {
+                        self.captureLiveRegion(displayID: displayID, rect: rect)
+                    }
+                case .captureWindow:
+                    self.capture(.window, afterMenu: false)
+                case .captureFullScreen:
+                    self.capture(.fullScreen, afterMenu: false)
+                case .scrollingCapture(let rect, let displayID):
+                    self.runScrollingFlow(preselectedRect: rect, displayID: displayID, autoStart: true, autoScroll: false, afterMenu: false)
+                case .captureText(_, _, let frozenImage):
+                    if let text = try? await TextRecognizer.recognizeInBackground(frozenImage, options: self.settings.ocrOptions) {
+                        self.handle(.success(.text(text)))
+                    }
+                case .recordVideo(let rect, let displayID):
+                    self.settings.videoFormat = self.settings.videoFormat == .gif ? .mp4 : self.settings.videoFormat
+                    self.startRegionRecording(displayID: displayID, rect: rect)
+                case .recordGIF(let rect, let displayID):
+                    self.settings.videoFormat = .gif
+                    self.startRegionRecording(displayID: displayID, rect: rect)
+                case .timedCapture(_, _):
+                    self.startTimedCapture(.previousArea)
+                }
+            } catch {
+                self.isCapturing = false
+                self.refreshMenuState()
+                self.handle(.failure(error))
+            }
+        }
+    }
+
+    private func captureLiveRegion(displayID: CGDirectDisplayID, rect: CGRect) {
+        guard beginCapture() else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            let result: Result<CaptureOutput, Error>
+            do {
+                let content = try await CaptureEngine.shareableContent()
+                let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: self.settings.includePinnedInCaptures)
+                guard let display = content.displays.first(where: { $0.displayID == displayID }) else { throw ScreenshotError.noDisplay }
+                let cg = try await CaptureEngine.capture(display, rect: rect, excludingWindows: excluded, showsCursor: self.settings.captureCursor)
+                result = .success(.image(ScreenshotManager.image(from: cg)))
+            } catch {
+                result = .failure(error)
+            }
+            self.isCapturing = false
+            self.refreshMenuState()
+            self.handle(result)
+        }
+    }
+
+    private func runScrollingFlow(
+        urlRect: URLCaptureRect? = nil,
+        preselectedRect: CGRect? = nil,
+        displayID: CGDirectDisplayID? = nil,
+        displayIndex: Int? = nil,
+        autoStart: Bool,
+        autoScroll: Bool,
+        afterMenu: Bool
+    ) {
+        guard beginCapture() else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if afterMenu { try? await Task.sleep(nanoseconds: 250_000_000) }
+            let result: Result<CaptureOutput, Error>
+            do {
+                var resolvedRect = preselectedRect
+                if let urlRect, let content = try? await CaptureEngine.shareableContent(),
+                   let disp = ScreenshotManager.resolveDisplay(index: displayIndex, in: content) {
+                    resolvedRect = urlRect.topLeftRect(displayHeight: disp.frame.height)
+                }
+                let image = try await self.screenshotManager.runScrollingCapture(
+                    preselectedRect: resolvedRect,
+                    displayID: displayID,
+                    displayIndex: displayIndex,
+                    autoStart: autoStart,
+                    autoScroll: autoScroll,
+                    settings: self.settings
+                )
+                result = .success(.image(image))
+            } catch {
+                result = .failure(error)
+            }
+            self.isCapturing = false
+            self.refreshMenuState()
+            self.handle(result)
+        }
+    }
+
+    private func startRegionRecording(displayID: CGDirectDisplayID, rect: CGRect) {
+        guard recordingController.isIdle, !isCapturing, !isStartingRecording else { return }
+        isStartingRecording = true
+        collectionWindow?.window?.orderOut(nil)
+        HUD.dismiss()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isStartingRecording = false }
+            do {
+                try await self.recordingController.start(.recordSelection, after: 0.1, preselectedRegion: (displayID, rect))
+            } catch {
+                self.handleRecordingError(error)
+            }
+        }
+    }
+
+    private func startURLRegionRecording(urlRect: URLCaptureRect, displayIndex: Int?) {
+        Task { @MainActor [weak self] in
+            guard let self, let content = try? await CaptureEngine.shareableContent(),
+                  let display = ScreenshotManager.resolveDisplay(index: displayIndex, in: content) else { return }
+            let rect = urlRect.topLeftRect(displayHeight: display.frame.height)
+            self.startRegionRecording(displayID: display.displayID, rect: rect)
         }
     }
 
@@ -1027,9 +1274,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// Counts down in the menu bar, then freezes the screen as it is, open menus and all.
     /// A click on the icon during the countdown cancels; it never opens QuickShot's menu,
     /// which would close the menu the user is waiting to capture.
-    private func startTimedCapture(_ action: CaptureAction) {
+    private func startTimedCapture(
+        _ action: CaptureAction,
+        customDelay: Int? = nil,
+        urlRect: URLCaptureRect? = nil,
+        displayIndex: Int? = nil,
+        cursorOverride: Bool? = nil,
+        overrideAction: URLPostCaptureAction? = nil
+    ) {
         guard beginCapture() else { return }
-        let delay = settings.captureDelay
+        let delay = max(1, customDelay ?? settings.captureDelay)
         iconReset?.cancel()
         statusItem.menu = nil
         statusItem.button?.target = self
@@ -1046,7 +1300,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self.endCountdown()
             // Let the menu bar redraw its usual icon before the screen freezes.
             try? await Task.sleep(nanoseconds: 100_000_000)
-            await self.runCapture(action)
+            if let urlRect {
+                let result: Result<CaptureOutput, Error>
+                do {
+                    result = .success(try await self.screenshotManager.captureDirect(
+                        urlRect: urlRect,
+                        displayIndex: displayIndex,
+                        asText: false,
+                        cursorOverride: cursorOverride,
+                        settings: self.settings
+                    ))
+                } catch {
+                    result = .failure(error)
+                }
+                self.isCapturing = false
+                self.refreshMenuState()
+                self.handle(result, overrideAction: overrideAction)
+            } else {
+                let result: Result<CaptureOutput, Error>
+                do {
+                    result = .success(try await self.screenshotManager.capture(
+                        action,
+                        settings: self.settings,
+                        displayIndex: displayIndex,
+                        cursorOverride: cursorOverride
+                    ))
+                } catch {
+                    result = .failure(error)
+                }
+                self.isCapturing = false
+                self.refreshMenuState()
+                self.handle(result, overrideAction: overrideAction)
+            }
         }
     }
 
