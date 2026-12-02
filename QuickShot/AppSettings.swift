@@ -7,29 +7,6 @@ import AppKit
 import Combine
 import UniformTypeIdentifiers
 
-/// Export format for saved screenshots.
-nonisolated enum ImageExportFormat: String, CaseIterable, Identifiable, Codable, Sendable {
-    case png = "PNG"
-    case jpeg = "JPEG"
-    case tiff = "TIFF"
-
-    var id: String { rawValue }
-    var fileExtension: String {
-        switch self {
-        case .png: return "png"
-        case .jpeg: return "jpg"
-        case .tiff: return "tiff"
-        }
-    }
-    var contentType: UTType {
-        switch self {
-        case .png: return .png
-        case .jpeg: return .jpeg
-        case .tiff: return .tiff
-        }
-    }
-}
-
 nonisolated enum QuickAccessCorner: String, CaseIterable, Identifiable, Codable, Sendable {
     case bottomLeft = "Bottom Left"
     case bottomRight = "Bottom Right"

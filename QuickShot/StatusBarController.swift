@@ -638,7 +638,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     func handleIncomingURL(_ url: URL) {
         if url.isFileURL, url.pathExtension.lowercased() == "quickshot" {
-            // Project opening wired in Pillar 3.
+            if let data = try? Data(contentsOf: url), let doc = AnnotationDocument.fromProjectData(data) {
+                openEditor(for: doc)
+            } else {
+                HUD.show("Could not open QuickShot project", symbol: "exclamationmark.triangle.fill")
+            }
             return
         }
         guard urlThrottler.shouldAccept() else { return }
@@ -678,8 +682,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .openFromClipboard:
             annotateFromClipboard()
         case .openAnnotate(let fileURL):
-            if let fileURL, let image = NSImage(contentsOf: fileURL) {
-                openEditor(for: image)
+            if let fileURL {
+                if fileURL.pathExtension.lowercased() == "quickshot",
+                   let data = try? Data(contentsOf: fileURL),
+                   let doc = AnnotationDocument.fromProjectData(data) {
+                    openEditor(for: doc)
+                } else if let image = NSImage(contentsOf: fileURL) {
+                    openEditor(for: image)
+                } else {
+                    openAnnotateFilePicker()
+                }
             } else {
                 openAnnotateFilePicker()
             }
@@ -754,7 +766,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func openEditor(for image: NSImage, historyItemID: UUID? = nil) {
-        let controller = AnnotationWindowController(image: image, settings: settings, collection: collection)
+        openEditor(for: AnnotationDocument(image: image), historyItemID: historyItemID)
+    }
+
+    private func openEditor(for document: AnnotationDocument, historyItemID: UUID? = nil) {
+        let controller = AnnotationWindowController(document: document, settings: settings, collection: collection)
+        controller.onPin = { [weak self] flattened in
+            self?.pinImage(flattened)
+        }
+        controller.onOpenProject = { [weak self] openedDoc in
+            self?.openEditor(for: openedDoc)
+        }
         controller.onExportedImage = { [weak self] rendered, isRedacted in
             guard let self else { return }
             if let historyItemID {

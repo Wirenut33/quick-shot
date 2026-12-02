@@ -7,6 +7,25 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+nonisolated enum SelectionAspectLock: String, CaseIterable, Identifiable, Sendable {
+    case free = "Free"
+    case square = "1:1"
+    case r4x3 = "4:3"
+    case r16x9 = "16:9"
+    case r9x16 = "9:16"
+
+    var id: String { rawValue }
+    var ratio: CGFloat? {
+        switch self {
+        case .free: return nil
+        case .square: return 1.0
+        case .r4x3: return 4.0 / 3.0
+        case .r16x9: return 16.0 / 9.0
+        case .r9x16: return 9.0 / 16.0
+        }
+    }
+}
+
 /// Aspect ratios shared by the Annotate Background Tool and Studio Video Editor.
 nonisolated enum CanvasAspectRatio: String, CaseIterable, Identifiable, Codable, Sendable {
     case auto = "Auto"
