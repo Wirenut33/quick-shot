@@ -9,6 +9,7 @@ import Combine
 import ImageIO
 import ScreenCaptureKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
@@ -34,6 +35,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var annotationWindows: [AnnotationWindowController] = []
     private var videoEditors: [VideoEditorWindowController] = []
     private lazy var recordingController = RecordingController(settings: settings)
+    /// Per-recording format override (e.g. All-In-One "Record GIF") so one GIF recording does
+    /// not permanently mutate `settings.videoFormat`.
+    private var pendingRecordingFormat: VideoFormat?
     private var recordingTimer: Timer?
     private var isCapturing = false
     /// Set from the moment a recording is requested until its start finishes, so a
@@ -89,6 +93,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         recordingController.onStateChange = { [weak self] in self?.recordingStateChanged() }
         recordingController.onInterrupted = { [weak self] in self?.stopRecording() }
         recordingController.onUserStopped = { [weak self] in self?.stopRecording() }
+        recordingController.onWarning = { [weak self] title, message, preserved in
+            self?.showRecordingWarning(title: title, message: message, preservedFiles: preserved)
+        }
         RecordingController.removeLeftovers()
         configureQuickAccessCallbacks()
 
@@ -383,8 +390,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let url = history.fileURL(for: item)
         if item.kind == .screenshot, let image = NSImage(contentsOf: url) {
             openEditor(for: image, historyItemID: item.id)
-        } else if item.kind == .recording || item.kind == .gif {
+        } else if item.kind == .recording {
             openVideoEditor(for: url)
+        } else if item.kind == .gif {
+            restoreHistoryItem(item)
         }
     }
 
@@ -405,13 +414,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                         card.statusBadge = "Copied"
                         self.confirm("Copied to clipboard")
                     }
-                case .video(let url, _, _, _):
+                case .video(let url, _, _, _, _, _):
                     let item = NSPasteboardItem()
                     item.setString(url.absoluteString, forType: .fileURL)
+                    if url.pathExtension.lowercased() == "gif", let data = try? Data(contentsOf: url) {
+                        item.setData(data, forType: NSPasteboard.PasteboardType(UTType.gif.identifier))
+                    }
                     NSPasteboard.general.clearContents()
                     if NSPasteboard.general.writeObjects([item]) {
                         card.statusBadge = "Copied"
-                        self.confirm("Copied recording")
+                        self.confirm(url.pathExtension.lowercased() == "gif" ? "Copied GIF" : "Copied recording")
                     }
                 }
             },
@@ -421,19 +433,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 case .image(let image, _):
                     self.saveImage(image)
                     card.statusBadge = "Saved"
-                case .video(let url, _, _, _):
+                case .video(let url, _, _, _, _, _):
                     self.saveMediaFile(url)
                     card.statusBadge = "Saved"
                 }
             },
             annotateOrEdit: { [weak self] card in
                 guard let self else { return }
-                self.quickAccess.dismiss(card)
                 switch card.content {
                 case .image(let image, let historyItem):
+                    self.quickAccess.dismiss(card)
                     self.openEditor(for: image, historyItemID: historyItem?.id)
-                case .video(let url, _, _, _):
-                    self.openVideoEditor(for: url)
+                case .video(let url, let editableURL, let preferredFormat, _, _, _):
+                    card.markEditorOpened()
+                    self.quickAccess.dismiss(card)
+                    if let editableURL, FileManager.default.fileExists(atPath: editableURL.path) {
+                        self.openVideoEditor(for: editableURL, preferredFormat: preferredFormat)
+                    } else if url.pathExtension.lowercased() == "gif" {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        self.openVideoEditor(for: url, preferredFormat: preferredFormat)
+                    }
                 }
             },
             pin: { [weak self] card in
@@ -528,7 +548,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return FileManager.default.fileExists(atPath: dest.path) ? dest : nil
         }
         if let url = saved ?? nil {
-            confirm("Saved \(url.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+            finishQuickImageSave(url)
             return
         }
         let panel = NSSavePanel()
@@ -538,7 +558,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if panel.runModal() == .OK, let dest = panel.url {
             try? FileManager.default.removeItem(at: dest)
             if (try? FileManager.default.copyItem(at: source, to: dest)) != nil {
-                confirm("Saved \(dest.lastPathComponent)", symbol: "square.and.arrow.down.fill")
+                finishQuickImageSave(dest)
             }
         }
     }
@@ -778,12 +798,31 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         controller.onOpenProject = { [weak self] openedDoc in
             self?.openEditor(for: openedDoc)
         }
+        var trackedHistoryID = historyItemID
         controller.onExportedImage = { [weak self] rendered, isRedacted in
             guard let self else { return }
-            if let historyItemID {
-                self.history.replaceScreenshot(id: historyItemID, with: rendered, isRedacted: isRedacted)
+            if let existingID = trackedHistoryID {
+                let updated = self.history.replaceScreenshot(id: existingID, with: rendered, isRedacted: isRedacted)
+                if updated == nil, let original = self.history.items.first(where: { $0.id == existingID }) {
+                    // Never silently leave an unredacted original sitting in Capture History on write failure.
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Could Not Update Capture History"
+                    alert.informativeText = isRedacted
+                        ? "QuickShot exported your redacted image, but could not overwrite the earlier unredacted copy in Capture History. Remove the original from History now?"
+                        : "QuickShot exported your annotated image, but could not update its entry in Capture History."
+                    alert.addButton(withTitle: "Remove Original from History")
+                    alert.addButton(withTitle: "Keep Original")
+                    alert.buttons.first?.hasDestructiveAction = true
+                    NSApp.activate(ignoringOtherApps: true)
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        self.history.delete(original)
+                        trackedHistoryID = nil
+                    }
+                }
             } else if self.settings.historyRetentionDays > 0 {
-                self.history.recordScreenshot(rendered, isRedacted: isRedacted, retentionDays: self.settings.historyRetentionDays)
+                let created = self.history.recordScreenshot(rendered, isRedacted: isRedacted, retentionDays: self.settings.historyRetentionDays)
+                trackedHistoryID = created?.id
             }
         }
         controller.onClose = { [weak self, weak controller] in
@@ -858,6 +897,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return
         case .idle:
             guard !isCapturing, !isStartingRecording else { return }
+            pendingRecordingFormat = nil
             isStartingRecording = true
             collectionWindow?.window?.orderOut(nil)
             HUD.dismiss()
@@ -876,26 +916,107 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func stopRecording() {
         guard recordingController.isRecording else { return }
+        let targetFormat = pendingRecordingFormat ?? settings.videoFormat
+        pendingRecordingFormat = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let url = try await self.recordingController.stop()
-                let asset = AVURLAsset(url: url)
+                let rawURL = try await self.recordingController.stop()
+                let asset = AVURLAsset(url: rawURL)
                 let duration = (try? await asset.load(.duration).seconds) ?? 0
                 let natural = (try? await asset.loadTracks(withMediaType: .video).first?.load(.naturalSize)) ?? .zero
-                let historyItem = self.history.recordMedia(
-                    from: url,
-                    kind: .recording,
-                    width: Int(natural.width),
-                    height: Int(natural.height),
-                    duration: duration,
-                    retentionDays: self.settings.historyRetentionDays
-                )
+                let hasAudio = !((try? await asset.loadTracks(withMediaType: .audio)) ?? []).isEmpty
+                let telemetry = CursorTelemetry.load(alongside: rawURL)
+
                 if self.settings.showQuickAccessOverlay {
-                    let overlayURL = historyItem.map { self.history.fileURL(for: $0) } ?? url
-                    self.quickAccess.present(.video(url: overlayURL, duration: duration, size: natural, historyItem: historyItem))
+                    // Render the user's selected delivery format ONCE (GIF, MP4, or cursor-composited MOV)
+                    // so Quick Access Copy / Save / Share / Drag always deliver the finished artifact with
+                    // the cursor intact, while retaining `rawURL` + sidecar for lossless Studio editing.
+                    let needsDeliveryRender = targetFormat == .gif
+                        || targetFormat == .mp4
+                        || (telemetry?.cursorHiddenInVideo == true && self.settings.recordShowCursor)
+                        || (self.settings.recordShowsClicks && !(telemetry?.clicks.isEmpty ?? true))
+
+                    var deliveredURL = rawURL
+                    var renderedTempURL: URL?
+                    if needsDeliveryRender && duration >= 0.05 {
+                        HUD.show(targetFormat == .gif ? "Finalizing GIF…" : "Finalizing \(targetFormat.shortTitle)…",
+                                 symbol: "film")
+                        defer { HUD.dismiss() }
+                        var cfg = StudioEditConfig()
+                        cfg.trimStart = 0
+                        cfg.trimEnd = duration
+                        cfg.includesAudio = hasAudio && targetFormat.isMovie
+                        cfg.cursorEnabled = self.settings.recordShowCursor
+                        cfg.cursorStyle = .arrow
+                        cfg.cursorSmoothing = 0.45
+                        cfg.clickEnabled = self.settings.recordShowsClicks
+                        cfg.clickColor = self.settings.clickColor
+                        cfg.clickSize = self.settings.clickSize
+                        cfg.clickStyle = self.settings.clickStyle
+                        cfg.clickAnimated = self.settings.clickAnimated
+                        cfg.outputFrameRate = self.settings.recordingFrameRate
+                        cfg.outputQuality = self.settings.recordingQuality
+
+                        let outURL = AppSettings.uniqueFileURL(
+                            in: RecordingController.recordingsFolder,
+                            base: AppSettings.recordingBaseName(),
+                            fileExtension: targetFormat.fileExtension
+                        )
+                        switch targetFormat {
+                        case .gif:
+                            try await StudioVideoRenderer.exportStudioGIF(
+                                from: rawURL,
+                                config: cfg,
+                                telemetry: telemetry,
+                                frameRate: self.settings.gifFrameRate,
+                                maxWidth: self.settings.gifMaxWidth,
+                                to: outURL
+                            )
+                        case .mp4:
+                            try await StudioVideoRenderer.exportStudioMovie(
+                                from: rawURL,
+                                config: cfg,
+                                telemetry: telemetry,
+                                fileType: .mp4,
+                                to: outURL
+                            )
+                        case .mov:
+                            try await StudioVideoRenderer.exportStudioMovie(
+                                from: rawURL,
+                                config: cfg,
+                                telemetry: telemetry,
+                                fileType: .mov,
+                                to: outURL
+                            )
+                        }
+                        deliveredURL = outURL
+                        renderedTempURL = outURL
+                    }
+
+                    let historyKind: HistoryItemKind = targetFormat == .gif ? .gif : .recording
+                    let historyItem = self.history.recordMedia(
+                        from: deliveredURL,
+                        kind: historyKind,
+                        width: Int(natural.width),
+                        height: Int(natural.height),
+                        duration: duration,
+                        retentionDays: self.settings.historyRetentionDays
+                    )
+                    if let renderedTempURL, historyItem != nil {
+                        try? FileManager.default.removeItem(at: renderedTempURL)
+                    }
+                    let overlayURL = historyItem.map { self.history.fileURL(for: $0) } ?? deliveredURL
+                    self.quickAccess.present(.video(
+                        url: overlayURL,
+                        editableSourceURL: rawURL,
+                        preferredFormat: targetFormat,
+                        duration: duration,
+                        size: natural,
+                        historyItem: historyItem
+                    ))
                 } else {
-                    self.openVideoEditor(for: url)
+                    self.openVideoEditor(for: rawURL, preferredFormat: targetFormat)
                 }
             } catch {
                 self.handleRecordingError(error)
@@ -976,8 +1097,44 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             showPrivacyAlert(title: "Microphone Access Needed", message: error.localizedDescription, pane: "Privacy_Microphone")
         case RecordingError.cameraDenied:
             showPrivacyAlert(title: "Camera Access Needed", message: error.localizedDescription, pane: "Privacy_Camera")
+        case RecordingError.concatenationFailed(let segments, _):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could Not Merge Recording Segments"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "Reveal Segments in Finder")
+            if segments.first != nil {
+                alert.addButton(withTitle: "Open First Segment")
+            }
+            alert.addButton(withTitle: "Close")
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting(segments)
+            } else if response == .alertSecondButtonReturn, let first = segments.first {
+                openVideoEditor(for: first)
+            }
         default:
             showAlert(title: "Recording Failed", message: error.localizedDescription)
+        }
+    }
+
+    private func showRecordingWarning(title: String, message: String, preservedFiles: [URL]) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        if !preservedFiles.isEmpty {
+            alert.addButton(withTitle: "Reveal Preserved File")
+            alert.addButton(withTitle: "Continue")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting(preservedFiles)
+            }
+        } else {
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
         }
     }
 
@@ -1037,8 +1194,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return .terminateNow
     }
 
-    private func openVideoEditor(for url: URL) {
-        let controller = VideoEditorWindowController(recording: url, settings: settings)
+    private func openVideoEditor(for url: URL, preferredFormat: VideoFormat? = nil) {
+        let controller = VideoEditorWindowController(recording: url, settings: settings, preferredFormat: preferredFormat)
+        var recordedForSession = false
+        controller.onExportedMedia = { [weak self] exportedURL, format, duration, size in
+            guard let self, !recordedForSession, self.settings.historyRetentionDays > 0 else { return }
+            recordedForSession = true
+            _ = self.history.recordMedia(
+                from: exportedURL,
+                kind: format == .gif ? .gif : .recording,
+                width: Int(size.width),
+                height: Int(size.height),
+                duration: duration,
+                retentionDays: self.settings.historyRetentionDays
+            )
+        }
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.videoEditors.removeAll { $0 === controller }
@@ -1173,10 +1343,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                         self.handle(.success(.text(text)))
                     }
                 case .recordVideo(let rect, let displayID):
-                    self.settings.videoFormat = self.settings.videoFormat == .gif ? .mp4 : self.settings.videoFormat
+                    self.pendingRecordingFormat = self.settings.videoFormat == .gif ? .mp4 : self.settings.videoFormat
                     self.startRegionRecording(displayID: displayID, rect: rect)
                 case .recordGIF(let rect, let displayID):
-                    self.settings.videoFormat = .gif
+                    self.pendingRecordingFormat = .gif
                     self.startRegionRecording(displayID: displayID, rect: rect)
                 case .timedCapture(_, _):
                     self.startTimedCapture(.previousArea)
@@ -1259,6 +1429,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             do {
                 try await self.recordingController.start(.recordSelection, after: 0.1, preselectedRegion: (displayID, rect))
             } catch {
+                self.pendingRecordingFormat = nil
                 self.handleRecordingError(error)
             }
         }

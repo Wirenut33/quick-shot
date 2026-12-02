@@ -55,6 +55,8 @@ enum RecordingError: LocalizedError {
     case cameraDenied
     case cameraUnavailable
     case failed(String)
+    /// Multi-segment assembly failed, but every recorded segment file was preserved on disk for recovery.
+    case concatenationFailed(segments: [URL], underlying: String)
 
     var errorDescription: String? {
         switch self {
@@ -66,6 +68,8 @@ enum RecordingError: LocalizedError {
             return "No camera is available. Connect one, or turn Camera off in the QuickShot menu."
         case .failed(let detail):
             return detail.isEmpty ? "The recording could not be made." : detail
+        case .concatenationFailed(let segments, let underlying):
+            return "QuickShot could not merge the \(segments.count) recording segments (\(underlying)). Your individual recording segments were preserved so no footage was lost."
         }
     }
 }
@@ -80,6 +84,8 @@ final class ScreenRecorder {
     var onInterrupted: (() -> Void)?
 
     private var stream: SCStream?
+    private var activeDisplay: SCDisplay?
+    private var isWindowRecording = false
     private var events: RecordingEvents?
     private var output: SCRecordingOutput?
     private var finished = false
@@ -98,9 +104,13 @@ final class ScreenRecorder {
             filter = SCContentFilter(desktopIndependentWindow: window)
             let rect = filter.contentRect.isEmpty ? window.frame : filter.contentRect
             areaSize = rect.size
+            isWindowRecording = true
+            activeDisplay = nil
         } else {
             filter = SCContentFilter(display: request.display, excludingWindows: request.excludedWindows)
             areaSize = request.sourceRect?.size ?? request.display.frame.size
+            isWindowRecording = false
+            activeDisplay = request.display
         }
         let configuration = SCStreamConfiguration()
         if request.window == nil, let sourceRect = request.sourceRect { configuration.sourceRect = sourceRect }
@@ -148,6 +158,14 @@ final class ScreenRecorder {
             self.stream = nil
             throw Self.classify(error)
         }
+    }
+
+    /// Updates excluded windows live during a display recording so newly opened QuickShot
+    /// windows (Settings, History, Quick Access cards) never leak into the active capture.
+    func updateExcludedWindows(_ excluded: [SCWindow]) async {
+        guard let stream, !isWindowRecording, let display = activeDisplay, !finished else { return }
+        let updated = SCContentFilter(display: display, excludingWindows: excluded)
+        try? await stream.updateContentFilter(updated)
     }
 
     /// Ends the recording and returns once the movie file is complete.

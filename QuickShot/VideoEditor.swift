@@ -33,6 +33,7 @@ final class VideoEditorModel: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var hasAudio = false
     @Published var studioConfig: StudioEditConfig
+    @Published var outputFormat: VideoFormat
     @Published var selectedZoomID: UUID?
     @Published var inspectorTab: StudioInspectorTab = .background
     @Published var showInspector = true
@@ -64,11 +65,12 @@ final class VideoEditorModel: ObservableObject {
         let request: ExportRequest
     }
 
-    init(url: URL, settings: AppSettings) {
+    init(url: URL, settings: AppSettings, preferredFormat: VideoFormat? = nil) {
         sourceURL = url
         baseName = url.deletingPathExtension().lastPathComponent
         player = AVPlayer(url: url)
         self.settings = settings
+        self.outputFormat = preferredFormat ?? settings.videoFormat
         let loadedTelemetry = CursorTelemetry.load(alongside: url)
         self.telemetry = loadedTelemetry
 
@@ -273,7 +275,7 @@ final class VideoEditorModel: ObservableObject {
         var parts = [RecordingGeometry.timecode(selectedDuration) + (isTrimmed ? " of " + RecordingGeometry.timecode(duration) : "")]
         if studioConfig.background.enabled { parts.append(studioConfig.background.aspectRatio.shortTitle) }
         if !studioConfig.zoomSegments.isEmpty { parts.append("\(studioConfig.zoomSegments.count) zoom\(studioConfig.zoomSegments.count == 1 ? "" : "s")") }
-        switch settings.videoFormat {
+        switch outputFormat {
         case .mp4, .mov:
             parts.append(hasAudio ? (studioConfig.includesAudio ? "with sound" : "muted") : "no sound")
         case .gif:
@@ -284,9 +286,9 @@ final class VideoEditorModel: ObservableObject {
 
     func currentRequest() -> ExportRequest {
         var cfg = studioConfig
-        cfg.includesAudio = cfg.includesAudio && hasAudio && settings.videoFormat.isMovie
+        cfg.includesAudio = cfg.includesAudio && hasAudio && outputFormat.isMovie
         return ExportRequest(
-            format: settings.videoFormat,
+            format: outputFormat,
             gifFrameRate: settings.gifFrameRate,
             gifWidth: settings.gifMaxWidth,
             studio: cfg
@@ -750,7 +752,7 @@ struct VideoEditorView: View {
 
             Toggle("Sound", isOn: $model.studioConfig.includesAudio)
                 .toggleStyle(.checkbox)
-                .disabled(!model.hasAudio || settings.videoFormat == .gif)
+                .disabled(!model.hasAudio || model.outputFormat == .gif)
 
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { model.showInspector.toggle() }
@@ -762,7 +764,7 @@ struct VideoEditorView: View {
 
             Spacer(minLength: 8)
 
-            Picker("Format", selection: $settings.videoFormat) {
+            Picker("Format", selection: $model.outputFormat) {
                 Text("MP4").tag(VideoFormat.mp4)
                 Text("MOV").tag(VideoFormat.mov)
                 Text("GIF").tag(VideoFormat.gif)
@@ -771,7 +773,7 @@ struct VideoEditorView: View {
             .labelsHidden()
             .fixedSize()
 
-            if settings.videoFormat == .gif {
+            if model.outputFormat == .gif {
                 Picker("Frame rate", selection: $settings.gifFrameRate) {
                     ForEach(GIFOptions.frameRates, id: \.self) { Text("\($0) fps").tag($0) }
                 }
@@ -858,10 +860,11 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
     private let model: VideoEditorModel
     private let settings: AppSettings
     private var discardConfirmed = false
+    var onExportedMedia: ((_ url: URL, _ format: VideoFormat, _ duration: Double, _ size: CGSize) -> Void)?
     var onClose: (() -> Void)?
 
-    init(recording url: URL, settings: AppSettings) {
-        model = VideoEditorModel(url: url, settings: settings)
+    init(recording url: URL, settings: AppSettings, preferredFormat: VideoFormat? = nil) {
+        model = VideoEditorModel(url: url, settings: settings, preferredFormat: preferredFormat)
         self.settings = settings
 
         let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
@@ -951,6 +954,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             defer { self.model.endWork() }
             guard let url = try? await self.model.export(request) else { return }
             self.model.markSaved()
+            self.onExportedMedia?(url, request.format, self.model.selectedDuration, self.model.naturalSize)
             let picker = NSSharingServicePicker(items: [url])
             picker.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
         }
@@ -972,6 +976,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
             NSPasteboard.general.clearContents()
             if NSPasteboard.general.writeObjects([item]) {
                 self.model.markSaved()
+                self.onExportedMedia?(url, format, self.model.selectedDuration, self.model.naturalSize)
                 HUD.show(format == .gif ? "Copied GIF (\(self.model.fileSizeDescription(of: url)))" : "Copied \(format.shortTitle)",
                          symbol: "doc.on.clipboard.fill")
             } else {
@@ -1001,6 +1006,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
                 self.model.statusMessage = nil
                 self.model.endWork()
                 if let destination = saved ?? nil {
+                    self.onExportedMedia?(destination, format, self.model.selectedDuration, self.model.naturalSize)
                     self.finishSave(destination, message: "Saved to \(self.settings.saveFolderName ?? "folder")")
                 } else {
                     self.save(askWhere: true)
@@ -1026,6 +1032,7 @@ final class VideoEditorWindowController: NSWindowController, NSWindowDelegate {
                 do {
                     try await Self.placeInBackground(exported, at: url)
                     self.model.statusMessage = nil
+                    self.onExportedMedia?(url, format, self.model.selectedDuration, self.model.naturalSize)
                     self.finishSave(url, message: "Saved \(url.lastPathComponent)")
                 } catch {
                     self.model.statusMessage = "Could not save: \(error.localizedDescription)"

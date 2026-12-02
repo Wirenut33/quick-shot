@@ -120,13 +120,23 @@ final class ScreenshotManager {
             }
             return .image(Self.image(from: image))
         case .window(let candidate, let fallback):
+            // In Freeze mode, honor the exact frozen instant the user saw when clicking the window
+            // (so moving video or transient popovers inside the window are not replaced by a later frame).
+            if settings.freezeScreen, let frozenWindow = fallback {
+                let composited = applyWindowBackground(frozenWindow, windowFrame: candidate.frame, settings: settings)
+                return .image(Self.image(from: composited))
+            }
             do {
+                if !settings.freezeScreen {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
                 let raw = try await CaptureEngine.capture(candidate.window, includeShadow: settings.windowCaptureShadow)
                 let composited = applyWindowBackground(raw, windowFrame: candidate.frame, settings: settings)
                 return .image(Self.image(from: composited))
             } catch {
                 guard let fallback else { throw error }
-                return .image(Self.image(from: fallback))
+                let composited = applyWindowBackground(fallback, windowFrame: candidate.frame, settings: settings)
+                return .image(Self.image(from: composited))
             }
         }
     }

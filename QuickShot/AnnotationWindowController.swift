@@ -249,9 +249,7 @@ final class AnnotationWindowController: NSWindowController, NSWindowDelegate {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: "quickshot") ?? .data]
         panel.canCreateDirectories = true
-        panel.message = editorDocument.hasRedactions
-            ? "Note: Editable .quickshot files retain the original unflattened image so marks stay editable. Share flattened PNG/JPEG files for redacted handoff."
-            : "Save as an editable QuickShot project (.quickshot) so you can change annotations later."
+        panel.message = "Warning: Editable .quickshot files retain the original unflattened image so every annotation, opaque cover, and redaction stays reversible. Export a flattened PNG/JPEG before sharing redacted content."
         panel.directoryURL = settings.saveFolderURL
             ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
         panel.nameFieldStringValue = "\(AppSettings.screenshotBaseName(prefix: settings.fileNamePrefix)).quickshot"

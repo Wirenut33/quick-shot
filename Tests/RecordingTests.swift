@@ -205,6 +205,31 @@ struct RecordingTests {
         }
         precondition(totalVariation(smoothed) < totalVariation(noisySamples) * 0.55, "CursorSmoother must visibly reduce cursor jitter")
 
+        // 3b. Multi-segment Pause/Resume cursor assembly eliminates startup lag & pause drift.
+        let segTel1 = CursorSegmentTelemetry(
+            samples: [CursorSample(time: 0.15, x: 0.1, y: 0.2, isPressed: false), CursorSample(time: 1.15, x: 0.4, y: 0.5, isPressed: true)],
+            clicks: [ClickEvent(time: 1.15, x: 0.4, y: 0.5)],
+            recordedDuration: 2.15
+        )
+        let segTel2 = CursorSegmentTelemetry(
+            samples: [CursorSample(time: 0.25, x: 0.6, y: 0.7, isPressed: false), CursorSample(time: 1.25, x: 0.8, y: 0.3, isPressed: true)],
+            clicks: [ClickEvent(time: 1.25, x: 0.8, y: 0.3)],
+            recordedDuration: 3.25
+        )
+        let assembled = CursorTelemetry.assemble(
+            segments: [
+                (telemetry: segTel1, mediaDuration: 2.0, videoStartOffset: 0.0),
+                (telemetry: segTel2, mediaDuration: 3.0, videoStartOffset: 0.0)
+            ],
+            sourceWidth: 1280,
+            sourceHeight: 720,
+            cursorHiddenInVideo: true
+        )
+        precondition(assembled.clicks.count == 2
+                     && abs(assembled.clicks[0].time - 1.0) < 0.001
+                     && abs(assembled.clicks[1].time - 3.0) < 0.001,
+                     "Assembled clicks across pause must align to media durations without drift: \(assembled.clicks)")
+
         // 4. Smart Zoom auto-generation & smoothstep camera ramp + velocity for Motion Blur.
         let telemetry = CursorTelemetry(
             samples: noisySamples,

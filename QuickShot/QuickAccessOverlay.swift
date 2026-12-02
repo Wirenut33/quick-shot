@@ -6,17 +6,28 @@
 import AppKit
 import AVFoundation
 import Combine
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Payload presented in a Quick Access Overlay card.
 enum QuickAccessContent {
     case image(NSImage, historyItem: HistoryItem?)
-    case video(url: URL, duration: Double, size: CGSize, historyItem: HistoryItem?)
+    /// `url` is the finished delivery file (GIF / MP4 / MOV with cursor rendered) used by Save,
+    /// Copy, Share, and Drag-and-Drop. `editableSourceURL` optionally points to the lossless raw
+    /// recording + telemetry sidecar so clicking Edit opens Studio Mode without double cursors.
+    case video(
+        url: URL,
+        editableSourceURL: URL? = nil,
+        preferredFormat: VideoFormat? = nil,
+        duration: Double,
+        size: CGSize,
+        historyItem: HistoryItem?
+    )
 
     var historyItem: HistoryItem? {
         switch self {
-        case .image(_, let item), .video(_, _, _, let item): return item
+        case .image(_, let item), .video(_, _, _, _, _, let item): return item
         }
     }
 
@@ -45,12 +56,18 @@ final class QuickAccessCardModel: ObservableObject, Identifiable {
     @Published var statusBadge: String?
     /// Temp file URL backing drag-and-drop and macOS Share Sheet.
     private(set) var dragFileURL: URL?
+    /// Set true once handed off to Studio Video Editor so dismiss does not delete `editableSourceURL`.
+    private(set) var handedOffToEditor = false
+
+    func markEditorOpened() {
+        handedOffToEditor = true
+    }
 
     var dimensionsText: String {
         switch content {
         case .image(let image, _):
             return "\(Int(image.size.width)) × \(Int(image.size.height))"
-        case .video(_, let duration, let size, _):
+        case .video(_, _, _, let duration, let size, _):
             let dims = size.width > 0 ? "\(Int(size.width)) × \(Int(size.height)) · " : ""
             return "\(dims)\(RecordingGeometry.timecode(duration))"
         }
@@ -70,7 +87,7 @@ final class QuickAccessCardModel: ObservableObject, Identifiable {
     var formatLabel: String {
         switch content {
         case .image: return AppSettings.shared.imageFormat.rawValue
-        case .video(let url, _, _, _): return url.pathExtension.uppercased()
+        case .video(let url, _, _, _, _, _): return url.pathExtension.uppercased()
         }
     }
 
@@ -84,7 +101,7 @@ final class QuickAccessCardModel: ObservableObject, Identifiable {
             } else {
                 self.dragFileURL = Self.writeTempImage(image)
             }
-        case .video(let url, _, _, _):
+        case .video(let url, _, _, _, _, _):
             self.dragFileURL = url
             loadVideoThumbnail(url: url)
         }
@@ -103,6 +120,16 @@ final class QuickAccessCardModel: ObservableObject, Identifiable {
     }
 
     private func loadVideoThumbnail(url: URL) {
+        if url.pathExtension.lowercased() == "gif" {
+            Task.detached {
+                if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    await MainActor.run { [weak self] in self?.thumbnail = img }
+                }
+            }
+            return
+        }
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -196,6 +223,16 @@ final class QuickAccessOverlayManager {
         entry.timer?.invalidate()
         if let historyID = entry.model.content.historyItem?.id {
             historyStore.markClosedOverlay(historyID)
+        }
+        // Clean up temporary lossless Studio source if the card was closed without opening Editor.
+        if !entry.model.handedOffToEditor,
+           case .video(let deliveryURL, let editableURL?, _, _, _, _) = entry.model.content,
+           editableURL.standardizedFileURL != deliveryURL.standardizedFileURL {
+            let tempRoot = RecordingController.recordingsFolder.standardizedFileURL.path + "/"
+            if editableURL.standardizedFileURL.path.hasPrefix(tempRoot) {
+                try? FileManager.default.removeItem(at: editableURL)
+                try? FileManager.default.removeItem(at: CursorTelemetry.sidecarURL(for: editableURL))
+            }
         }
         WindowRegistry.shared.unregister(entry.panel)
         NSAnimationContext.runAnimationGroup({ ctx in

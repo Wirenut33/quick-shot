@@ -270,11 +270,14 @@ final class AppSettings: ObservableObject {
         collectMode = defaults.bool(forKey: Key.collect)
         // Upgrade migration: existing users who already ran QuickShot before Quick Access Overlay
         // existed keep their exact Annotate -> Collect -> Copy workflow unless they opt into Overlay.
-        // Fresh installs enable Quick Access Overlay by default (CleanShot signature workflow).
+        // Fresh installs enable Quick Access Overlay by default and persist it immediately so
+        // completing Welcome does not flip them into the legacy upgrade branch on second launch.
         if defaults.object(forKey: Key.showQuickAccessOverlay) != nil {
             showQuickAccessOverlay = defaults.bool(forKey: Key.showQuickAccessOverlay)
         } else {
-            showQuickAccessOverlay = !(hadCompletedWelcome || hasLegacyAnnotate)
+            let initialQuickAccess = !(hadCompletedWelcome || hasLegacyAnnotate)
+            showQuickAccessOverlay = initialQuickAccess
+            defaults.set(initialQuickAccess, forKey: Key.showQuickAccessOverlay)
         }
         autoCopyOnCapture = defaults.object(forKey: Key.autoCopyOnCapture) == nil ? true : defaults.bool(forKey: Key.autoCopyOnCapture)
         copyPathMode = defaults.bool(forKey: Key.copyPath)

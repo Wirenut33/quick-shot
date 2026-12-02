@@ -274,7 +274,9 @@ final class CaptureHistoryStore: ObservableObject {
 
     func clearAll() {
         for item in items {
-            try? FileManager.default.removeItem(at: fileURL(for: item))
+            let url = fileURL(for: item)
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("quickshot-telemetry.json"))
         }
         items = []
         recentlyClosedIDs = []
@@ -288,7 +290,9 @@ final class CaptureHistoryStore: ObservableObject {
         var removed = 0
         items.removeAll { item in
             if item.createdAt < cutoff {
-                try? FileManager.default.removeItem(at: fileURL(for: item))
+                let url = fileURL(for: item)
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("quickshot-telemetry.json"))
                 recentlyClosedIDs.removeAll { $0 == item.id }
                 removed += 1
                 return true

@@ -178,8 +178,19 @@ struct CaptureTests {
             d.removePersistentDomain(forName: s)
             return settings
         }
-        // Fresh install defaults to Quick Access Overlay + auto-copy.
-        precondition(makeMigratedSettings(welcome: false, annotate: nil, collect: false).postCaptureRoute() == .quickAccessOverlay(alsoCopy: true))
+        // Fresh install defaults to Quick Access Overlay + auto-copy AND persists across second launch
+        // after Welcome completes (never flipping into the legacy upgrade branch).
+        do {
+            let freshSuite = "QuickShotFresh-\(UUID().uuidString)"
+            let freshDefaults = UserDefaults(suiteName: freshSuite)!
+            defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
+            let firstLaunch = AppSettings(defaults: freshDefaults)
+            precondition(firstLaunch.showQuickAccessOverlay && firstLaunch.postCaptureRoute() == .quickAccessOverlay(alsoCopy: true))
+            firstLaunch.welcomeCompleted = true
+            let secondLaunch = AppSettings(defaults: freshDefaults)
+            precondition(secondLaunch.showQuickAccessOverlay && secondLaunch.postCaptureRoute() == .quickAccessOverlay(alsoCopy: true),
+                         "Fresh install must keep Quick Access Overlay enabled on second launch after completing Welcome")
+        }
         // Upgrading users keep exact Annotate -> Collect -> Copy precedence.
         precondition(makeMigratedSettings(welcome: true, annotate: true, collect: false).postCaptureRoute() == .annotate)
         precondition(makeMigratedSettings(welcome: true, annotate: false, collect: false).postCaptureRoute() == .copy)
@@ -237,6 +248,8 @@ struct CaptureTests {
         let storedDiskImg = NSImage(contentsOf: history.fileURL(for: replaced))!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
         let diskOCR = try TextRecognizer.recognize(storedDiskImg)
         precondition(!diskOCR.contains("48213"), "History file must hold the redacted image, not the raw unredacted original")
+        precondition(history.replaceScreenshot(id: UUID(), with: redactedImg, isRedacted: true) == nil,
+                     "Replacing a missing History item must return nil so callers can alert the user")
         history.markClosedOverlay(recent.id)
         precondition(history.popRecentlyClosed()?.id == recent.id)
 

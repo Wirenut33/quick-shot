@@ -22,6 +22,13 @@ nonisolated struct ClickEvent: Codable, Equatable, Sendable {
     var y: CGFloat
 }
 
+/// Per-segment cursor capture recorded relative to that segment's start (`0...`).
+nonisolated struct CursorSegmentTelemetry: Codable, Equatable, Sendable {
+    var samples: [CursorSample]
+    var clicks: [ClickEvent]
+    var recordedDuration: Double
+}
+
 /// Sidecar cursor telemetry saved alongside a recording so Studio Mode can apply Smart Zooms,
 /// Smooth Cursor Movement, and customizable cursor/click appearance without a double cursor.
 nonisolated struct CursorTelemetry: Codable, Equatable, Sendable {
@@ -47,18 +54,67 @@ nonisolated struct CursorTelemetry: Codable, Equatable, Sendable {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(CursorTelemetry.self, from: data)
     }
+
+    /// Rebuilds one unified cursor timeline from per-segment telemetry aligned to each
+    /// finalized segment's real AVFoundation media duration and video start offset so
+    /// pauses and stream warm-up latency never cause cumulative cursor/click drift.
+    static func assemble(
+        segments: [(telemetry: CursorSegmentTelemetry, mediaDuration: Double, videoStartOffset: Double)],
+        sourceWidth: CGFloat,
+        sourceHeight: CGFloat,
+        cursorHiddenInVideo: Bool
+    ) -> CursorTelemetry {
+        var allSamples: [CursorSample] = []
+        var allClicks: [ClickEvent] = []
+        var timelineOffset: Double = 0
+
+        for entry in segments {
+            let mediaDur = max(0, entry.mediaDuration)
+            guard mediaDur > 0.001 else { continue }
+            let startupLag = max(0, entry.telemetry.recordedDuration - mediaDur)
+            let shift = max(startupLag, max(0, entry.videoStartOffset))
+
+            for sample in entry.telemetry.samples {
+                let local = min(max(0, sample.time - shift), mediaDur)
+                allSamples.append(CursorSample(
+                    time: timelineOffset + local,
+                    x: sample.x,
+                    y: sample.y,
+                    isPressed: sample.isPressed
+                ))
+            }
+            for click in entry.telemetry.clicks {
+                let local = min(max(0, click.time - shift), mediaDur)
+                allClicks.append(ClickEvent(
+                    time: timelineOffset + local,
+                    x: click.x,
+                    y: click.y
+                ))
+            }
+            timelineOffset += mediaDur
+        }
+
+        return CursorTelemetry(
+            version: 1,
+            samples: allSamples,
+            clicks: allClicks,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            cursorHiddenInVideo: cursorHiddenInVideo
+        )
+    }
 }
 
 /// Records capture-relative cursor positions and clicks at 60Hz using sandbox-safe AppKit polling
-/// (`NSEvent.mouseLocation` + `NSEvent.pressedMouseButtons`). Supports Pause/Resume cleanly by
-/// advancing its logical timeline only while unpaused.
+/// (`NSEvent.mouseLocation` + `NSEvent.pressedMouseButtons`). Records each Pause/Resume segment
+/// independently from `t = 0` so `CursorTelemetry.assemble` can anchor each segment to its
+/// actual finalized video duration with zero pause drift.
 @MainActor
 final class CursorRecorder {
     private let regionProvider: () -> CGRect
-    private var samples: [CursorSample] = []
-    private var clicks: [ClickEvent] = []
+    private var segmentSamples: [CursorSample] = []
+    private var segmentClicks: [ClickEvent] = []
     private var timer: Timer?
-    private var accumulatedElapsed: Double = 0
     private var activeSegmentStart: Date?
     private var wasPressed = false
     let cursorHiddenInVideo: Bool
@@ -69,25 +125,14 @@ final class CursorRecorder {
         self.regionProvider = regionProvider
     }
 
-    func start() {
-        accumulatedElapsed = 0
-        samples = []
-        clicks = []
-        wasPressed = false
-        resume()
-    }
+    var currentSourceSize: CGSize { regionProvider().size }
 
-    func pause() {
-        if let start = activeSegmentStart {
-            accumulatedElapsed += Date().timeIntervalSince(start)
-            activeSegmentStart = nil
-        }
+    func startSegment() {
         timer?.invalidate()
         timer = nil
-    }
-
-    func resume() {
-        guard activeSegmentStart == nil else { return }
+        segmentSamples = []
+        segmentClicks = []
+        wasPressed = false
         activeSegmentStart = Date()
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sampleNow() }
@@ -97,32 +142,41 @@ final class CursorRecorder {
         sampleNow()
     }
 
-    func finish() -> CursorTelemetry {
-        pause()
-        let region = regionProvider()
-        return CursorTelemetry(
-            version: 1,
-            samples: samples,
-            clicks: clicks,
-            sourceWidth: region.width,
-            sourceHeight: region.height,
-            cursorHiddenInVideo: cursorHiddenInVideo
+    func finishSegment() -> CursorSegmentTelemetry {
+        timer?.invalidate()
+        timer = nil
+        let duration = activeSegmentStart.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        activeSegmentStart = nil
+        let result = CursorSegmentTelemetry(
+            samples: segmentSamples,
+            clicks: segmentClicks,
+            recordedDuration: duration
         )
+        segmentSamples = []
+        segmentClicks = []
+        wasPressed = false
+        return result
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        activeSegmentStart = nil
     }
 
     private func sampleNow() {
         guard let start = activeSegmentStart else { return }
         let region = regionProvider()
         guard region.width > 1, region.height > 1 else { return }
-        let t = accumulatedElapsed + Date().timeIntervalSince(start)
+        let t = Date().timeIntervalSince(start)
         let mouse = NSEvent.mouseLocation
         // Convert AppKit global (bottom-left) to normalized video coordinates (top-left).
         let nx = (mouse.x - region.minX) / region.width
         let ny = (region.maxY - mouse.y) / region.height
         let pressed = (NSEvent.pressedMouseButtons & 1) != 0
-        samples.append(CursorSample(time: t, x: nx, y: ny, isPressed: pressed))
+        segmentSamples.append(CursorSample(time: t, x: nx, y: ny, isPressed: pressed))
         if pressed && !wasPressed && nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 {
-            clicks.append(ClickEvent(time: t, x: nx, y: ny))
+            segmentClicks.append(ClickEvent(time: t, x: nx, y: ny))
         }
         wasPressed = pressed
     }

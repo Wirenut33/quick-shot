@@ -22,6 +22,7 @@ enum CaptureWindowPolicy: Equatable {
 @MainActor
 final class WindowRegistry {
     static let shared = WindowRegistry()
+    static let didChangeNotification = Notification.Name("QuickShotWindowRegistryDidChange")
 
     private struct Entry {
         weak var window: NSWindow?
@@ -33,10 +34,12 @@ final class WindowRegistry {
     func register(_ window: NSWindow, policy: CaptureWindowPolicy) {
         prune()
         entries[ObjectIdentifier(window)] = Entry(window: window, policy: policy)
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     func unregister(_ window: NSWindow) {
         entries.removeValue(forKey: ObjectIdentifier(window))
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     /// Returns all `SCWindow` objects belonging to QuickShot that should be excluded from

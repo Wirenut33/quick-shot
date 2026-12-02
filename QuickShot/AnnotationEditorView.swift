@@ -437,7 +437,7 @@ struct AnnotationEditorView: View {
             Menu {
                 Button("Save As… (⇧⌘S)") { commands.save(true) }
                 Divider()
-                Button("Save Editable Project (.quickshot)…") { commands.saveProject() }
+                Button("Save Editable Project (.quickshot — Keeps Originals)…") { commands.saveProject() }
                 Button("Open Project (.quickshot)…") { commands.openProject() }
                 Divider()
                 Button("Add to Snapshot Collection") { commands.addToCollection() }
