@@ -72,6 +72,34 @@ final class WindowRegistry {
         }
     }
 
+    /// Builds a process-level `SCContentFilter` excluding QuickShot's entire process except for
+    /// windows explicitly registered as `.includeInCapture` (Desktop Icon Hider, Camera Bubble,
+    /// Keystroke HUD, Live Click Overlay) and optional `.pinnedScreenshot` windows.
+    /// Because exclusion is process-wide, newly opened QuickShot windows (Settings, Capture History,
+    /// alerts, etc.) can never leak into an active display recording.
+    func displayContentFilter(for display: SCDisplay, in content: SCShareableContent, includePinned: Bool) -> SCContentFilter {
+        prune()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let ownApps = content.applications.filter { $0.processID == ownPID }
+        guard !ownApps.isEmpty else {
+            return SCContentFilter(display: display, excludingWindows: excludedWindows(in: content, includePinned: includePinned))
+        }
+        var includedIDs: Set<CGWindowID> = []
+        for entry in entries.values {
+            guard let win = entry.window, win.windowNumber > 0 else { continue }
+            switch entry.policy {
+            case .includeInCapture:
+                includedIDs.insert(CGWindowID(win.windowNumber))
+            case .pinnedScreenshot where includePinned:
+                includedIDs.insert(CGWindowID(win.windowNumber))
+            default:
+                break
+            }
+        }
+        let exceptions = content.windows.filter { includedIDs.contains($0.windowID) }
+        return SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: exceptions)
+    }
+
     private func prune() {
         entries = entries.filter { $0.value.window != nil }
     }

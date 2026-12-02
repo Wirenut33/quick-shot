@@ -33,7 +33,7 @@ final class RecordingController {
     private var recorder: ScreenRecorder?
     private var currentRequest: RecordingRequest?
     private var completedSegments: [(url: URL, telemetry: CursorSegmentTelemetry)] = []
-    private var isTransitioningPause = false
+    private var pauseTransitionTask: Task<Void, Never>?
     private var windowObserver: NSObjectProtocol?
     private var accumulatedTime: TimeInterval = 0
     private var camera: CameraBubble?
@@ -196,7 +196,9 @@ final class RecordingController {
         barTimer = timer
 
         let refreshedContent = (try? await CaptureEngine.shareableContent()) ?? content
-        let excluded = WindowRegistry.shared.excludedWindows(in: refreshedContent, includePinned: settings.includePinnedInCaptures)
+        let displayFilter = targetWindow == nil
+            ? WindowRegistry.shared.displayContentFilter(for: display, in: refreshedContent, includePinned: settings.includePinnedInCaptures)
+            : nil
         let request = RecordingRequest(
             display: display,
             window: targetWindow,
@@ -208,7 +210,7 @@ final class RecordingController {
             showsClicks: false, // Handled cleanly by LiveClickOverlay or Studio Mode renderer.
             frameRate: settings.recordingFrameRate,
             resolution: settings.recordingResolution,
-            excludedWindows: excluded
+            displayFilter: displayFilter
         )
         currentRequest = request
 
@@ -248,8 +250,8 @@ final class RecordingController {
     private func refreshLiveExcludedWindows() async {
         guard let recorder, let request = currentRequest, request.window == nil else { return }
         guard let content = try? await CaptureEngine.shareableContent() else { return }
-        let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
-        await recorder.updateExcludedWindows(excluded)
+        let filter = WindowRegistry.shared.displayContentFilter(for: request.display, in: content, includePinned: settings.includePinnedInCaptures)
+        await recorder.updateContentFilter(filter)
     }
 
     private func startNextSegment(request: RecordingRequest) async throws {
@@ -258,10 +260,10 @@ final class RecordingController {
         let rec = ScreenRecorder(outputURL: url)
         rec.onInterrupted = { [weak self] in self?.recorderInterrupted() }
         self.recorder = rec
-        // Refresh excluded windows right before each resumed segment starts too.
+        // Refresh process-level display filter right before each resumed segment starts too.
         var freshRequest = request
         if request.window == nil, let content = try? await CaptureEngine.shareableContent() {
-            let excluded = WindowRegistry.shared.excludedWindows(in: content, includePinned: settings.includePinnedInCaptures)
+            let filter = WindowRegistry.shared.displayContentFilter(for: request.display, in: content, includePinned: settings.includePinnedInCaptures)
             freshRequest = RecordingRequest(
                 display: request.display,
                 window: nil,
@@ -273,55 +275,59 @@ final class RecordingController {
                 showsClicks: request.showsClicks,
                 frameRate: request.frameRate,
                 resolution: request.resolution,
-                excludedWindows: excluded
+                displayFilter: filter
             )
         }
         try await rec.start(freshRequest)
     }
 
     func togglePause() async {
-        guard !isTransitioningPause else { return }
-        isTransitioningPause = true
-        defer { isTransitioningPause = false }
-
-        switch state {
-        case .recording(let since):
-            accumulatedTime += Date().timeIntervalSince(since)
-            let segTelemetry = cursorRecorder?.finishSegment() ?? CursorSegmentTelemetry(samples: [], clicks: [], recordedDuration: 0)
-            state = .paused(accumulated: accumulatedTime)
-            if let rec = recorder {
-                recorder = nil
-                do {
-                    let segURL = try await rec.stop()
-                    completedSegments.append((url: segURL, telemetry: segTelemetry))
-                } catch {
-                    // Never silently lose footage on pause failure: preserve any partial file on disk and warn the user.
-                    let partialExists = FileManager.default.fileExists(atPath: rec.outputURL.path)
-                        && ((try? rec.outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
-                    let preserved = partialExists ? [rec.outputURL] : []
-                    let detail = partialExists
-                        ? "The paused segment did not finalize cleanly (\(error.localizedDescription)). The partial segment was preserved so you can recover it."
-                        : "The paused segment could not be saved (\(error.localizedDescription)). Earlier segments remain safe."
-                    onWarning?("Segment Pause Warning", detail, preserved)
+        guard pauseTransitionTask == nil else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            switch self.state {
+            case .recording(let since):
+                self.accumulatedTime += Date().timeIntervalSince(since)
+                let segTelemetry = self.cursorRecorder?.finishSegment() ?? CursorSegmentTelemetry(samples: [], clicks: [], recordedDuration: 0)
+                self.state = .paused(accumulated: self.accumulatedTime)
+                if let rec = self.recorder {
+                    self.recorder = nil
+                    do {
+                        let segURL = try await rec.stop()
+                        self.completedSegments.append((url: segURL, telemetry: segTelemetry))
+                    } catch {
+                        // Never silently lose footage on pause failure: preserve any partial file on disk and warn the user.
+                        let partialExists = FileManager.default.fileExists(atPath: rec.outputURL.path)
+                            && ((try? rec.outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+                        let preserved = partialExists ? [rec.outputURL] : []
+                        let detail = partialExists
+                            ? "The paused segment did not finalize cleanly (\(error.localizedDescription)). The partial segment was preserved so you can recover it."
+                            : "The paused segment could not be saved (\(error.localizedDescription)). Earlier segments remain safe."
+                        self.onWarning?("Segment Pause Warning", detail, preserved)
+                    }
                 }
+                self.controlBar?.update(elapsed: self.accumulatedTime, paused: true)
+            case .paused:
+                guard let request = self.currentRequest else { return }
+                do {
+                    try await self.startNextSegment(request: request)
+                    self.cursorRecorder?.startSegment()
+                    self.state = .recording(since: Date())
+                    self.controlBar?.update(elapsed: self.accumulatedTime, paused: false)
+                } catch {
+                    self.onWarning?("Could Not Resume Recording", error.localizedDescription, [])
+                }
+            default:
+                break
             }
-            controlBar?.update(elapsed: accumulatedTime, paused: true)
-        case .paused:
-            guard let request = currentRequest else { return }
-            do {
-                try await startNextSegment(request: request)
-                cursorRecorder?.startSegment()
-                state = .recording(since: Date())
-                controlBar?.update(elapsed: accumulatedTime, paused: false)
-            } catch {
-                onWarning?("Could Not Resume Recording", error.localizedDescription, [])
-            }
-        default:
-            break
         }
+        pauseTransitionTask = task
+        await task.value
+        if pauseTransitionTask == task { pauseTransitionTask = nil }
     }
 
     func discardActiveRecording() async {
+        if let pending = pauseTransitionTask { await pending.value }
         guard isRecording else { return }
         state = .finishing
         if let rec = recorder { await rec.cancel() }
@@ -386,6 +392,9 @@ final class RecordingController {
     }
 
     func stop() async throws -> URL {
+        // Wait for any in-flight Pause/Resume segment transition before inspecting `recorder`
+        // or `completedSegments`, so clicking Stop immediately after Pause never drops a segment.
+        if let pending = pauseTransitionTask { await pending.value }
         guard isRecording else { throw ScreenshotError.cancelled }
         state = .finishing
         let trailingTelemetry = cursorRecorder?.finishSegment()

@@ -939,59 +939,84 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
                     var deliveredURL = rawURL
                     var renderedTempURL: URL?
-                    if needsDeliveryRender && duration >= 0.05 {
+                    if needsDeliveryRender {
                         HUD.show(targetFormat == .gif ? "Finalizing GIF…" : "Finalizing \(targetFormat.shortTitle)…",
                                  symbol: "film")
                         defer { HUD.dismiss() }
-                        var cfg = StudioEditConfig()
-                        cfg.trimStart = 0
-                        cfg.trimEnd = duration
-                        cfg.includesAudio = hasAudio && targetFormat.isMovie
-                        cfg.cursorEnabled = self.settings.recordShowCursor
-                        cfg.cursorStyle = .arrow
-                        cfg.cursorSmoothing = 0.45
-                        cfg.clickEnabled = self.settings.recordShowsClicks
-                        cfg.clickColor = self.settings.clickColor
-                        cfg.clickSize = self.settings.clickSize
-                        cfg.clickStyle = self.settings.clickStyle
-                        cfg.clickAnimated = self.settings.clickAnimated
-                        cfg.outputFrameRate = self.settings.recordingFrameRate
-                        cfg.outputQuality = self.settings.recordingQuality
+                        do {
+                            guard duration.isFinite, duration >= 0.05 else {
+                                throw VideoExportError.emptyRange
+                            }
+                            var cfg = StudioEditConfig()
+                            cfg.trimStart = 0
+                            cfg.trimEnd = duration
+                            cfg.includesAudio = hasAudio && targetFormat.isMovie
+                            cfg.cursorEnabled = self.settings.recordShowCursor
+                            cfg.cursorStyle = .arrow
+                            cfg.cursorSmoothing = 0.45
+                            cfg.clickEnabled = self.settings.recordShowsClicks
+                            cfg.clickColor = self.settings.clickColor
+                            cfg.clickSize = self.settings.clickSize
+                            cfg.clickStyle = self.settings.clickStyle
+                            cfg.clickAnimated = self.settings.clickAnimated
+                            cfg.outputFrameRate = self.settings.recordingFrameRate
+                            cfg.outputQuality = self.settings.recordingQuality
 
-                        let outURL = AppSettings.uniqueFileURL(
-                            in: RecordingController.recordingsFolder,
-                            base: AppSettings.recordingBaseName(),
-                            fileExtension: targetFormat.fileExtension
-                        )
-                        switch targetFormat {
-                        case .gif:
-                            try await StudioVideoRenderer.exportStudioGIF(
-                                from: rawURL,
-                                config: cfg,
-                                telemetry: telemetry,
-                                frameRate: self.settings.gifFrameRate,
-                                maxWidth: self.settings.gifMaxWidth,
-                                to: outURL
+                            let outURL = AppSettings.uniqueFileURL(
+                                in: RecordingController.recordingsFolder,
+                                base: AppSettings.recordingBaseName(),
+                                fileExtension: targetFormat.fileExtension
                             )
-                        case .mp4:
-                            try await StudioVideoRenderer.exportStudioMovie(
+                            switch targetFormat {
+                            case .gif:
+                                try await StudioVideoRenderer.exportStudioGIF(
+                                    from: rawURL,
+                                    config: cfg,
+                                    telemetry: telemetry,
+                                    frameRate: self.settings.gifFrameRate,
+                                    maxWidth: self.settings.gifMaxWidth,
+                                    to: outURL
+                                )
+                            case .mp4:
+                                try await StudioVideoRenderer.exportStudioMovie(
+                                    from: rawURL,
+                                    config: cfg,
+                                    telemetry: telemetry,
+                                    fileType: .mp4,
+                                    to: outURL
+                                )
+                            case .mov:
+                                try await StudioVideoRenderer.exportStudioMovie(
+                                    from: rawURL,
+                                    config: cfg,
+                                    telemetry: telemetry,
+                                    fileType: .mov,
+                                    to: outURL
+                                )
+                            }
+                            deliveredURL = outURL
+                            renderedTempURL = outURL
+                        } catch {
+                            // Never silently deliver the wrong format (MOV) as GIF/MP4, AND never
+                            // discard the captured raw recording on export failure: preserve it in
+                            // History and offer Studio Editor / Finder recovery immediately.
+                            let savedRaw = self.history.recordMedia(
                                 from: rawURL,
-                                config: cfg,
-                                telemetry: telemetry,
-                                fileType: .mp4,
-                                to: outURL
+                                kind: .recording,
+                                width: Int(natural.width),
+                                height: Int(natural.height),
+                                duration: duration,
+                                retentionDays: self.settings.historyRetentionDays
                             )
-                        case .mov:
-                            try await StudioVideoRenderer.exportStudioMovie(
-                                from: rawURL,
-                                config: cfg,
-                                telemetry: telemetry,
-                                fileType: .mov,
-                                to: outURL
+                            let preservedURL = savedRaw.map { self.history.fileURL(for: $0) } ?? rawURL
+                            self.showDeliveryRenderFailure(
+                                format: targetFormat,
+                                error: error,
+                                rawURL: rawURL,
+                                preservedURL: preservedURL
                             )
+                            return
                         }
-                        deliveredURL = outURL
-                        renderedTempURL = outURL
                     }
 
                     let historyKind: HistoryItemKind = targetFormat == .gif ? .gif : .recording
@@ -1116,6 +1141,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         default:
             showAlert(title: "Recording Failed", message: error.localizedDescription)
+        }
+    }
+
+    private func showDeliveryRenderFailure(format: VideoFormat, error: Error, rawURL: URL, preservedURL: URL) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could Not Finalize \(format.shortTitle)"
+        alert.informativeText = "QuickShot could not convert the recording to \(format.shortTitle) (\(error.localizedDescription)). Your raw recording was preserved so no footage was lost."
+        alert.addButton(withTitle: "Open in Studio Editor")
+        alert.addButton(withTitle: "Reveal Raw Recording")
+        alert.addButton(withTitle: "Close")
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            openVideoEditor(for: rawURL, preferredFormat: format)
+        } else if response == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([preservedURL])
         }
     }
 

@@ -22,6 +22,8 @@ struct RecordingRequest {
     let frameRate: Int
     let resolution: RecordingResolution
     let excludedWindows: [SCWindow]
+    /// Optional pre-built process-level display filter (excluding QuickShot except included overlays).
+    let displayFilter: SCContentFilter?
 
     init(
         display: SCDisplay,
@@ -34,7 +36,8 @@ struct RecordingRequest {
         showsClicks: Bool,
         frameRate: Int = 30,
         resolution: RecordingResolution = .native,
-        excludedWindows: [SCWindow] = []
+        excludedWindows: [SCWindow] = [],
+        displayFilter: SCContentFilter? = nil
     ) {
         self.display = display
         self.window = window
@@ -47,6 +50,7 @@ struct RecordingRequest {
         self.frameRate = frameRate
         self.resolution = resolution
         self.excludedWindows = excludedWindows
+        self.displayFilter = displayFilter
     }
 }
 
@@ -107,7 +111,7 @@ final class ScreenRecorder {
             isWindowRecording = true
             activeDisplay = nil
         } else {
-            filter = SCContentFilter(display: request.display, excludingWindows: request.excludedWindows)
+            filter = request.displayFilter ?? SCContentFilter(display: request.display, excludingWindows: request.excludedWindows)
             areaSize = request.sourceRect?.size ?? request.display.frame.size
             isWindowRecording = false
             activeDisplay = request.display
@@ -160,12 +164,11 @@ final class ScreenRecorder {
         }
     }
 
-    /// Updates excluded windows live during a display recording so newly opened QuickShot
-    /// windows (Settings, History, Quick Access cards) never leak into the active capture.
-    func updateExcludedWindows(_ excluded: [SCWindow]) async {
-        guard let stream, !isWindowRecording, let display = activeDisplay, !finished else { return }
-        let updated = SCContentFilter(display: display, excludingWindows: excluded)
-        try? await stream.updateContentFilter(updated)
+    /// Updates the display filter live during a display recording when intentionally included
+    /// overlays (Camera Bubble, Keystroke HUD, Pinned windows) are added or removed.
+    func updateContentFilter(_ filter: SCContentFilter) async {
+        guard let stream, !isWindowRecording, activeDisplay != nil, !finished else { return }
+        try? await stream.updateContentFilter(filter)
     }
 
     /// Ends the recording and returns once the movie file is complete.
