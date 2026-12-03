@@ -410,7 +410,6 @@ struct AnnotationEditorView: View {
     private var actionBar: some View {
         HStack(spacing: 8) {
             DragMeExportButton(fileURLProvider: commands.makeDragFile)
-                .frame(width: 88, height: 24)
                 .help("Drag this flattened screenshot into Slack, Mail, Finder, or any app")
 
             Text(document.statusMessage)
@@ -431,7 +430,7 @@ struct AnnotationEditorView: View {
             }
             .help("Pin this flattened screenshot floating above all windows")
 
-            ShareAnchorButton { view in commands.share(view) }
+            ShareAnchorButton(controlSize: .regular) { view in commands.share(view) }
                 .help("Share flattened screenshot via macOS Share Sheet")
 
             Menu {
@@ -471,54 +470,97 @@ struct AnnotationEditorView: View {
     }
 }
 
-/// CleanShot's iconic "Drag Me" button inside Annotate — dragging it exports a flattened PNG
+/// CleanShot's iconic "Drag Me" button inside Annotate — dragging it exports a flattened image
 /// and starts a native macOS `NSDraggingSession` straight into any other app.
-struct DragMeExportButton: NSViewRepresentable {
+struct DragMeExportButton: View {
     let fileURLProvider: () -> URL?
+    @State private var isHovering = false
+
+    var body: some View {
+        Label("Drag Me", systemImage: "hand.draw")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(isHovering ? 0.14 : 0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+            )
+            .overlay(DragMeHitHost(fileURLProvider: fileURLProvider, isHovering: $isHovering))
+            .fixedSize()
+    }
+}
+
+private struct DragMeHitHost: NSViewRepresentable {
+    let fileURLProvider: () -> URL?
+    @Binding var isHovering: Bool
 
     func makeNSView(context: Context) -> DragMeNSView {
         let v = DragMeNSView()
         v.fileURLProvider = fileURLProvider
+        v.onHoverChanged = { hovering in isHovering = hovering }
         return v
     }
 
     func updateNSView(_ nsView: DragMeNSView, context: Context) {
         nsView.fileURLProvider = fileURLProvider
+        nsView.onHoverChanged = { hovering in isHovering = hovering }
     }
 }
 
 final class DragMeNSView: NSView, NSDraggingSource {
     var fileURLProvider: (() -> URL?)?
+    var onHoverChanged: ((Bool) -> Void)?
     private var origin: CGPoint?
+    private var pushedClosedHand = false
+    private var tracking: NSTrackingArea?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-
-        let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "hand.draw", accessibilityDescription: "Drag screenshot")
-        icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
-        let label = NSTextField(labelWithString: "Drag Me")
-        label.font = .systemFont(ofSize: 11.5, weight: .medium)
-        let stack = NSStackView(views: [icon, label])
-        stack.orientation = .horizontal
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+    private func popClosedHandIfNeeded() {
+        guard pushedClosedHand else { return }
+        pushedClosedHand = false
+        NSCursor.pop()
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
 
     override func mouseDown(with event: NSEvent) {
         origin = convert(event.locationInWindow, from: nil)
+        if !pushedClosedHand {
+            pushedClosedHand = true
+            NSCursor.closedHand.push()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        origin = nil
+        popClosedHandIfNeeded()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -526,6 +568,7 @@ final class DragMeNSView: NSView, NSDraggingSource {
         let p = convert(event.locationInWindow, from: nil)
         guard hypot(p.x - origin.x, p.y - origin.y) > 4 else { return }
         self.origin = nil
+        popClosedHandIfNeeded()
         guard let url = fileURLProvider?() else { return }
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
         let preview = NSImage(contentsOf: url) ?? NSWorkspace.shared.icon(forFile: url.path)

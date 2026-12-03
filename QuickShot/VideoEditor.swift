@@ -804,7 +804,7 @@ struct VideoEditorView: View {
                 .truncationMode(.tail)
             Spacer(minLength: 8)
             Group {
-                ShareAnchorButton { view in commands.share(view) }
+                ShareAnchorButton(controlSize: .regular) { view in commands.share(view) }
                     .help("Share exported video via macOS Share Sheet")
                 Button("Copy") { commands.copy() }
                     .keyboardShortcut("c", modifiers: .command)

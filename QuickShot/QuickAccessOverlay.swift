@@ -476,8 +476,10 @@ private struct QuickAccessCardView: View {
     }
 }
 
-/// Provides a real `NSView` anchor for `NSSharingServicePicker`.
+/// Provides a real `NSView` anchor for `NSSharingServicePicker`, sized strictly to its native
+/// button dimensions so it never stretches across SwiftUI toolbars.
 struct ShareAnchorButton: NSViewRepresentable {
+    var controlSize: NSControl.ControlSize = .small
     let onShare: (NSView) -> Void
 
     func makeNSView(context: Context) -> NSButton {
@@ -487,13 +489,22 @@ struct ShareAnchorButton: NSViewRepresentable {
             action: #selector(Coordinator.clicked(_:))
         )
         button.bezelStyle = .rounded
-        button.controlSize = .small
+        button.controlSize = controlSize
         button.toolTip = "Share…"
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.sizeToFit()
         return button
     }
 
     func updateNSView(_ nsView: NSButton, context: Context) {
+        nsView.controlSize = controlSize
         context.coordinator.onShare = onShare
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSButton, context: Context) -> CGSize? {
+        nsView.fittingSize
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onShare: onShare) }
